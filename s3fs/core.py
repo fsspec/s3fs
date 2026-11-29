@@ -718,7 +718,13 @@ class S3FileSystem(AsyncFileSystem):
                 pass
         try:
             # close the actual socket
-            s3._client._endpoint.http_session._connector._close()
+            http_session = s3._client._endpoint.http_session
+            if getattr(http_session, "_sessions", None) is not None:
+                for session in http_session._sessions.values():
+                    if not session.closed:
+                        session.connector._close()
+            else:
+                http_session._connector._close()
         except AttributeError:
             # but during shutdown, it may have gone
             pass
@@ -747,8 +753,11 @@ class S3FileSystem(AsyncFileSystem):
             }
         if self.key is None or self.secret is None:  # automatic credentials
             return {"anon": False}
-        async with self.session.create_client("sts") as sts:
-            cred = sts.get_session_token(DurationSeconds=exp)["Credentials"]
+        await self.set_session()
+        async with self.session.create_client(
+            "sts", aws_access_key_id=self.key, aws_secret_access_key=self.secret
+        ) as sts:
+            cred = (await sts.get_session_token(DurationSeconds=exp))["Credentials"]
             return {
                 "key": cred["AccessKeyId"],
                 "secret": cred["SecretAccessKey"],
@@ -1161,7 +1170,7 @@ class S3FileSystem(AsyncFileSystem):
             raise FileNotFoundError
 
         try:
-            await self._call_s3("delete_bucket", Bucket=path)
+            await self._call_s3("delete_bucket", Bucket=bucket)
         except botocore.exceptions.ClientError as e:
             if "NoSuchBucket" in str(e):
                 raise FileNotFoundError(path) from e
@@ -1374,7 +1383,17 @@ class S3FileSystem(AsyncFileSystem):
                     version_id=version_id or vers,
                 )
 
-        return await _error_wrapper(_call_and_read, retries=self.retries)
+        try:
+            return await _error_wrapper(_call_and_read, retries=self.retries)
+        except OSError as ex:
+            cause = ex.__cause__
+            if (
+                isinstance(cause, ClientError)
+                and cause.response["Error"].get("Code") == "InvalidRange"
+            ):
+                # S3 rejects a range with no bytes in it, which a slice returns empty
+                return b""
+            raise
 
     async def _cat_file_concurrent(
         self,
@@ -1410,7 +1429,7 @@ class S3FileSystem(AsyncFileSystem):
         for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
             results = await asyncio.gather(
                 *[
-                    _read_chunk(start, end)
+                    _error_wrapper(_read_chunk, args=(start, end), retries=self.retries)
                     for start, end in ranges[batch_start:batch_stop]
                 ]
             )
@@ -1646,7 +1665,9 @@ class S3FileSystem(AsyncFileSystem):
             for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
                 results = await asyncio.gather(
                     *[
-                        _download_chunk(start, end)
+                        _error_wrapper(
+                            _download_chunk, args=(start, end), retries=self.retries
+                        )
                         for start, end in ranges[batch_start:batch_stop]
                     ]
                 )
@@ -1871,12 +1892,16 @@ class S3FileSystem(AsyncFileSystem):
             raise ValueError("Failed to list path %r: %s" % (path, e))
 
     async def _checksum(self, path, refresh=False):
-        """
-        Unique value for current version of file
+        """Return a change token for an object or directory.
 
-        If the checksum is the same from one moment to another, the contents
-        are guaranteed to be the same. If the checksum changes, the contents
-        *might* have changed.
+        For an object this is its S3 ETag's hexadecimal prefix converted to
+        an integer, without any multipart part-count suffix. It is not a
+        portable content checksum: the same bytes uploaded with different
+        multipart boundaries may produce different tokens, and matching
+        tokens do not prove that two objects have identical bytes. To compare
+        content independently of how it was uploaded, hash the object bytes.
+
+        For a directory this token is derived from its metadata.
 
         Parameters
         ----------
@@ -2136,7 +2161,7 @@ class S3FileSystem(AsyncFileSystem):
         if recursive:
             allfiles = await self._find(path, withdirs=False)
             await asyncio.gather(
-                *[self._chmod(p, acl, recursive=False) for p in allfiles]
+                *[self._chmod(p, acl, recursive=False, **kwargs) for p in allfiles]
             )
         elif key:
             if acl not in key_acls:
@@ -2208,7 +2233,7 @@ class S3FileSystem(AsyncFileSystem):
                             Bucket=bucket,
                             Key=key,
                             UploadId=mpu["UploadId"],
-                            CopySource=f,
+                            CopySource=self._strip_protocol(f),
                             PartNumber=i + 1,
                         )
                     )
@@ -2382,6 +2407,8 @@ class S3FileSystem(AsyncFileSystem):
             the generated etag.
         """
         path1 = self._strip_protocol(path1)
+        if self.split_path(path2)[2]:
+            raise ValueError("Cannot copy to a versioned file!")
         bucket, key, vers = self.split_path(path1)
 
         info = await self._info(path1, bucket, key, version_id=vers)
@@ -2494,12 +2521,18 @@ class S3FileSystem(AsyncFileSystem):
                 # special path to completely remove versioned bucket
                 await self._rm_versioned_bucket_contents(bucket)
         paths = await self._expand_path(path, recursive=recursive)
-        files = [p for p in paths if self.split_path(p)[1]]
-        dirs = [p for p in paths if not self.split_path(p)[1]]
-        # TODO: fails if more than one bucket in list
+        files_by_bucket = {}
+        dirs = []
+        for p in paths:
+            bucket, key, _ = self.split_path(p)
+            if key:
+                files_by_bucket.setdefault(bucket, []).append(p)
+            else:
+                dirs.append(p)
         out = await _run_coros_in_chunks(
             [
                 self._bulk_delete(files[i : i + 1000], **kwargs)
+                for files in files_by_bucket.values()
                 for i in range(0, len(files), 1000)
             ],
             batch_size=3,
@@ -2975,7 +3008,9 @@ class S3AsyncStreamedFile(AbstractAsyncStreamedFile):
     async def read(self, length=-1):
         if self.r is None:
             bucket, key, gen = self.fs.split_path(self.path)
-            r = await self.fs._call_s3("get_object", Bucket=bucket, Key=key)
+            r = await self.fs._call_s3(
+                "get_object", Bucket=bucket, Key=key, **version_id_kw(gen)
+            )
             self.size = int(r["ResponseMetadata"]["HTTPHeaders"]["content-length"])
             self.r = r["Body"]
         out = await self.r.read(length)

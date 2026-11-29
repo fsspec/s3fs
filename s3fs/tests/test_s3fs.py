@@ -15,6 +15,7 @@ import pytest
 import moto
 from moto.moto_server.threaded_moto_server import ThreadedMotoServer
 from itertools import chain
+from unittest.mock import AsyncMock, MagicMock
 import fsspec.core
 from dateutil.tz import tzutc
 
@@ -158,7 +159,56 @@ def test_simple(s3):
     with s3.open(a, "rb") as f:
         out = f.read(len(data))
         assert len(data) == len(out)
-        assert out == data
+    assert out == data
+
+
+@pytest.mark.parametrize("existing_session", [False, True])
+def test_get_delegated_s3pars_awaits_sts(monkeypatch, existing_session):
+    session = MagicMock()
+    client = MagicMock()
+    client.get_session_token = AsyncMock(
+        return_value={
+            "Credentials": {
+                "AccessKeyId": "delegated-key",
+                "SecretAccessKey": "delegated-secret",
+                "SessionToken": "delegated-token",
+            }
+        }
+    )
+    context = session.create_client.return_value
+    context.__aenter__ = AsyncMock(return_value=client)
+    context.__aexit__ = AsyncMock(return_value=False)
+    factory = MagicMock(return_value=session)
+    monkeypatch.setattr(s3fs.core.aiobotocore.session, "AioSession", factory)
+    fs = S3FileSystem(
+        key="source-key",
+        secret="source-secret",
+        session=session if existing_session else None,
+        skip_instance_cache=True,
+    )
+    set_session = AsyncMock(wraps=fs.set_session)
+    monkeypatch.setattr(fs, "set_session", set_session)
+
+    assert fs.get_delegated_s3pars(exp=900) == {
+        "key": "delegated-key",
+        "secret": "delegated-secret",
+        "token": "delegated-token",
+        "anon": False,
+    }
+    set_session.assert_awaited_once_with()
+    assert fs.session is session
+    assert fs._s3 is client
+    assert session.create_client.call_count == 2
+    assert session.create_client.call_args_list[0].args == ("s3",)
+    session.create_client.assert_any_call(
+        "sts", aws_access_key_id="source-key", aws_secret_access_key="source-secret"
+    )
+    client.get_session_token.assert_awaited_once_with(DurationSeconds=900)
+    context.__aexit__.assert_awaited_once()
+    if existing_session:
+        factory.assert_not_called()
+    else:
+        factory.assert_called_once_with()
 
 
 def test_with_size(s3):
@@ -734,6 +784,13 @@ def test_rmdir(s3):
 
     with pytest.raises(OSError):
         s3.rmdir(test_bucket_name)
+
+
+@pytest.mark.parametrize("path", ["s3://test1_bucket", "test1_bucket/"])
+def test_rmdir_bucket_url(s3, path):
+    s3.mkdir("test1_bucket")
+    s3.rmdir(path)
+    assert "test1_bucket" not in s3.ls("/")
 
 
 def test_mkdir(s3):
@@ -1403,6 +1460,51 @@ def test_parallel_download_closes_bodies(tmp_path, monkeypatch, method, error):
     assert all(body.closed for body in bodies)
 
 
+@pytest.mark.parametrize("method", ["get_file", "cat_file"])
+def test_parallel_download_retries_interrupted_read(tmp_path, monkeypatch, method):
+    data = b"parallel download"
+    bodies = []
+    ranges = []
+    reads = []
+
+    class Body(io.BytesIO):
+        async def read(self, *args):
+            reads.append(self)
+            if len(reads) == 1:
+                raise TimeoutError("interrupted read")
+            return super().read(*args)
+
+    async def get_object(method, **kwargs):
+        assert method == "get_object"
+        if "Range" in kwargs:
+            ranges.append(kwargs["Range"])
+            start, end = map(int, kwargs["Range"].removeprefix("bytes=").split("-"))
+            body = Body(data[start : end + 1])
+        else:
+            body = Body(data)
+        bodies.append(body)
+        return {"Body": body, "ContentLength": len(body.getvalue())}
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", get_object)
+    destination = tmp_path / "download"
+
+    async def size(path):
+        return len(data)
+
+    monkeypatch.setattr(fs, "_size", size)
+    if method == "get_file":
+        download = fs._get_file(
+            "test/download", destination, chunksize=10, max_concurrency=2
+        )
+    else:
+        download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+    result = asyncio.run(download)
+    assert (destination.read_bytes() if method == "get_file" else result) == data
+    assert ranges == ["bytes=0-9", "bytes=10-16", "bytes=0-9"]
+    assert all(body.closed for body in bodies)
+
+
 @pytest.mark.parametrize("size", [2**10, 10 * 2**20])
 def test_put_file_with_callback(s3, tmpdir, size):
     test_file = str(tmpdir.join("test.json"))
@@ -1457,6 +1559,34 @@ def test_cat_file_empty_range(s3, monkeypatch, start, end):
     monkeypatch.setattr(s3, "_call_s3", recording_call_s3)
     assert s3.cat_file(path, start=start, end=end) == b""
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "data,start,end",
+    [
+        (b"abcdef", 6, None),
+        (b"abcdef", 6, 8),
+        (b"abcdef", 20, None),
+        (b"abcdef", 20, 30),
+        (b"", 0, None),
+        (b"", None, 4),
+        (b"", 0, 4),
+        (b"", 2, 4),
+    ],
+)
+def test_cat_file_range_past_end(s3, data, start, end):
+    # S3 answers these with InvalidRange, where a slice of the object is empty
+    path = test_bucket_name + "/past-end"
+    s3.pipe_file(path, data)
+    assert s3.cat_file(path, start=start, end=end) == b""
+
+
+def test_cat_ranges_with_zero_byte_object(s3):
+    full = test_bucket_name + "/has-data"
+    empty = test_bucket_name + "/zero-byte"
+    s3.pipe_file(full, b"abcdef")
+    s3.pipe_file(empty, b"")
+    assert s3.cat_ranges([full, empty], 0, 4, on_error="raise") == [b"abcd", b""]
 
 
 @pytest.mark.parametrize("factor", [1, 5, 6])
@@ -1844,13 +1974,14 @@ def test_writable(s3):
         assert not f.writable()
 
 
-def test_merge(s3):
+@pytest.mark.parametrize("prefix", ["", "s3://"])
+def test_merge(s3, prefix):
     with s3.open(a, "wb") as f:
         f.write(b"a" * 10 * 2**20)
 
     with s3.open(b, "wb") as f:
         f.write(b"a" * 10 * 2**20)
-    s3.merge(test_bucket_name + "/joined", [a, b])
+    s3.merge(prefix + test_bucket_name + "/joined", [prefix + a, prefix + b])
     assert s3.info(test_bucket_name + "/joined")["size"] == 2 * 10 * 2**20
 
 
@@ -3019,6 +3150,33 @@ def test_s3fs_etag_preserving_multipart_copy(monkeypatch, s3):
     s3.rm(test_file1)
 
 
+@pytest.mark.parametrize("copy_mode", ["basic", "managed", "preserve_etag"])
+def test_copy_rejects_versioned_destination(s3, monkeypatch, copy_mode):
+    s3 = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    source = versioned_bucket_name + "/source"
+    target = versioned_bucket_name + "/target"
+    data = b"a" * (10 * 2**20)
+    s3.pipe_file(source, data, chunksize=5 * 2**20)
+    s3.pipe_file(target, b"original")
+    version_id = s3.info(target)["VersionId"]
+    if copy_mode == "managed":
+        monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    preserve_etag = copy_mode == "preserve_etag"
+
+    with pytest.raises(ValueError, match="Cannot copy to a versioned file"):
+        s3.cp_file(
+            source, f"{target}?versionId={version_id}", preserve_etag=preserve_etag
+        )
+
+    assert s3.cat_file(target) == b"original"
+    assert len(s3.object_version_info(target)) == 1
+    assert not s3.list_multipart_uploads(versioned_bucket_name)
+    s3.cp_file(source, target, preserve_etag=preserve_etag)
+    assert s3.cat_file(target) == data
+
+
 def test_etag_preserving_copy_of_older_version(s3):
     s3 = S3FileSystem(
         anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
@@ -4084,6 +4242,24 @@ def test_normal_ls_and_find_still_populate_dircache(s3):
     s3.ls(data_dir)
     assert data_dir in s3.dircache
     assert len(s3.dircache[data_dir]) == 2
+
+
+def test_rm_multiple_buckets(s3):
+    other_bucket = "test-other"
+    get_boto3_client().create_bucket(Bucket=other_bucket)
+    paths = [
+        f"{test_bucket_name}/first",
+        f"{other_bucket}/second",
+        f"{test_bucket_name}/third",
+    ]
+    s3.pipe({path: b"data" for path in paths})
+    untouched = f"{test_bucket_name}/untouched"
+    s3.pipe(untouched, b"keep")
+
+    s3.rm(paths)
+
+    assert not any(s3.exists(path) for path in paths)
+    assert s3.cat(untouched) == b"keep"
 
 
 @pytest.mark.parametrize(
