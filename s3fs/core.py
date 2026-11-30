@@ -158,6 +158,17 @@ key_acls = {
 buck_acls = {"private", "public-read", "public-read-write", "authenticated-read"}
 
 
+async def _gather_or_cancel(coros):
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def _error_wrapper(func, *, args=(), kwargs=None, retries):
     if kwargs is None:
         kwargs = {}
@@ -1427,8 +1438,8 @@ class S3FileSystem(AsyncFileSystem):
 
         buf = bytearray(content_length)
         for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
-            results = await asyncio.gather(
-                *[
+            results = await _gather_or_cancel(
+                [
                     _error_wrapper(_read_chunk, args=(start, end), retries=self.retries)
                     for start, end in ranges[batch_start:batch_stop]
                 ]
@@ -1663,8 +1674,8 @@ class S3FileSystem(AsyncFileSystem):
             f0.truncate(content_length)
 
             for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
-                results = await asyncio.gather(
-                    *[
+                results = await _gather_or_cancel(
+                    [
                         _error_wrapper(
                             _download_chunk, args=(start, end), retries=self.retries
                         )

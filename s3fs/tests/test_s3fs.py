@@ -1461,6 +1461,48 @@ def test_parallel_download_closes_bodies(tmp_path, monkeypatch, method, error):
 
 
 @pytest.mark.parametrize("method", ["get_file", "cat_file"])
+def test_parallel_download_cancels_pending_chunks(tmp_path, monkeypatch, method):
+    data = b"parallel download"
+    bodies = []
+
+    class Body(io.BytesIO):
+        async def read(self, *args):
+            if self.getvalue() == data[:10]:
+                raise ValueError("failed read")
+            await asyncio.Event().wait()
+
+    async def get_object(method, **kwargs):
+        if "Range" in kwargs:
+            start, end = map(int, kwargs["Range"].removeprefix("bytes=").split("-"))
+            body = Body(data[start : end + 1])
+        else:
+            body = Body(data)
+        bodies.append(body)
+        return {"Body": body, "ContentLength": len(body.getvalue())}
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", get_object)
+
+    async def size(path):
+        return len(data)
+
+    monkeypatch.setattr(fs, "_size", size)
+
+    async def download():
+        if method == "get_file":
+            coro = fs._get_file(
+                "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
+            )
+        else:
+            coro = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+        with pytest.raises(ValueError):
+            await coro
+        assert all(body.closed for body in bodies)
+
+    asyncio.run(download())
+
+
+@pytest.mark.parametrize("method", ["get_file", "cat_file"])
 def test_parallel_download_retries_interrupted_read(tmp_path, monkeypatch, method):
     data = b"parallel download"
     bodies = []
