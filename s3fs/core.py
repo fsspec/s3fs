@@ -26,8 +26,9 @@ from fsspec.asyn import (
 from fsspec.callbacks import _DEFAULT_CALLBACK
 
 import aiobotocore
-import botocore
 import aiobotocore.session
+import botocore
+import botocore.session
 from aiobotocore.config import AioConfig
 from botocore.exceptions import ClientError, HTTPClientError, ParamValidationError
 from botocore.parsers import ResponseParserError
@@ -428,6 +429,13 @@ class S3FileSystem(AsyncFileSystem):
         self.cache_regions = cache_regions
         self._s3 = None
         self._set_session_lock = asyncio.Lock()
+        if isinstance(session, botocore.session.Session) and not isinstance(
+            session, aiobotocore.session.AioSession
+        ):
+            raise TypeError(
+                "session must be an aiobotocore.session.AioSession instance, "
+                f"got {type(session).__module__}.{type(session).__name__}"
+            )
         self.session = session
         self._session_is_owned = (
             session is None
