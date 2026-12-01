@@ -4,19 +4,26 @@ Changelog
 Unreleased
 ----------
 
+- Accept ``s3://`` URLs and trailing slashes for the bucket in ``rmdir``, and ``s3://`` URLs for the source files in ``merge``.
+- Preserve per-call request options when recursively changing object ACLs.
+- Honor object version selectors in async streamed reads.
+
 - Preserve exclusive-create conditions and file options when committing empty files.
 - Forward per-call S3 request options through single-object and batched deletes.
 - Delete the requested object version in ``rm_file`` when the path includes one.
 - Only return versions of the requested key from ``object_version_info``, not of other keys sharing it as a prefix.
 - Use the part sizes of the requested source version in ETag-preserving copies.
+- Keep the source object's content headers and user metadata when ``cp_file`` copies it in parts (objects over 150 MiB, or ``preserve_etag=True``).
 - List at most one entry when checking ``isdir``, and do not cache listings truncated by ``max_items``.
 
 - Return empty ``cat_file`` slices without issuing an S3 range request (#1064).
 - Resolve negative ``cat_file`` offsets against the size of the version being read, so crossed slices return no data instead of the whole object.
+- Return empty ``cat_file`` slices for ranges at or past the end of an object, and for ranged reads of zero-byte objects, instead of raising ``InvalidRange``.
 
 - Preserve missing-version errors instead of falling back to a directory (#886)
 - Raise translated errors when S3 reports per-object failures for bulk deletes (#838)
 - Recognize readable directories with prefix-scoped S3 permissions (#1049)
+- Retry interrupted chunk reads in parallel ``get_file`` and ``cat_file`` downloads
 
 2026.9.0
 --------
