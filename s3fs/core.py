@@ -161,7 +161,7 @@ buck_acls = {"private", "public-read", "public-read-write", "authenticated-read"
 async def _gather_or_cancel(coros):
     tasks = [asyncio.ensure_future(coro) for coro in coros]
     try:
-        return await asyncio.gather(*tasks)
+        return await asyncio.shield(asyncio.gather(*tasks))
     except BaseException:
         for task in tasks:
             task.cancel()
