@@ -158,15 +158,31 @@ key_acls = {
 buck_acls = {"private", "public-read", "public-read-write", "authenticated-read"}
 
 
+def _retrieve_future_exception(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 async def _gather_or_cancel(coros):
     tasks = [asyncio.ensure_future(coro) for coro in coros]
+    gathered = asyncio.gather(*tasks)
     try:
-        return await asyncio.shield(asyncio.gather(*tasks))
-    except BaseException:
+        return await asyncio.shield(gathered)
+    except BaseException as original:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            # A repeated cancellation can interrupt the drain, but the original
+            # gather still owns child outcomes and must not be left unobserved.
+            pass
+        finally:
+            if gathered.done():
+                _retrieve_future_exception(gathered)
+            else:
+                gathered.add_done_callback(_retrieve_future_exception)
+        raise original
 
 
 async def _error_wrapper(func, *, args=(), kwargs=None, retries):

@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import errno
 import datetime
 from contextlib import contextmanager
@@ -1444,20 +1445,43 @@ def test_parallel_download_closes_bodies(tmp_path, monkeypatch, method, error):
         return len(data)
 
     monkeypatch.setattr(fs, "_size", size)
-    if method == "get_file":
-        download = fs._get_file(
-            "test/download", destination, chunksize=10, max_concurrency=2
-        )
-    else:
-        download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
-    if error is None:
-        result = asyncio.run(download)
-        assert (destination.read_bytes() if method == "get_file" else result) == data
-    else:
-        with pytest.raises(error):
-            asyncio.run(download)
+
+    async def run_download():
+        exception_contexts = _record_loop_exceptions() if error is not None else None
+        if method == "get_file":
+            download = fs._get_file(
+                "test/download", destination, chunksize=10, max_concurrency=2
+            )
+        else:
+            download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+        if error is None:
+            result = await download
+            assert (
+                destination.read_bytes() if method == "get_file" else result
+            ) == data
+        else:
+            with pytest.raises(error):
+                await download
+            await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(run_download())
     assert ranges == ["bytes=0-9", "bytes=10-16"]
     assert all(body.closed for body in bodies)
+
+
+def _record_loop_exceptions():
+    contexts = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: contexts.append(context)
+    )
+    return contexts
+
+
+async def _assert_no_loop_exceptions(contexts):
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not contexts
 
 
 @pytest.mark.parametrize("method", ["get_file", "cat_file"])
@@ -1489,6 +1513,7 @@ def test_parallel_download_cancels_pending_chunks(tmp_path, monkeypatch, method)
     monkeypatch.setattr(fs, "_size", size)
 
     async def download():
+        exception_contexts = _record_loop_exceptions()
         if method == "get_file":
             coro = fs._get_file(
                 "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
@@ -1498,6 +1523,7 @@ def test_parallel_download_cancels_pending_chunks(tmp_path, monkeypatch, method)
         with pytest.raises(ValueError):
             await coro
         assert all(body.closed for body in bodies)
+        await _assert_no_loop_exceptions(exception_contexts)
 
     asyncio.run(download())
 
@@ -1556,6 +1582,7 @@ def test_parallel_download_parent_cancellation_finishes_cleanup(
     monkeypatch.setattr(fs, "_size", size)
 
     async def cancel_download():
+        exception_contexts = _record_loop_exceptions()
         if method == "get_file":
             download = fs._get_file(
                 "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
@@ -1586,6 +1613,7 @@ def test_parallel_download_parent_cancellation_finishes_cleanup(
         assert cleanup_cancellation_counts == [1, 1]
         assert all(event.is_set() for event in cleanup_finished)
         assert all(getattr(body, "cleanup_finished", False) for body in read_bodies)
+        await _assert_no_loop_exceptions(exception_contexts)
 
     asyncio.run(cancel_download())
 
