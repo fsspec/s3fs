@@ -4021,6 +4021,19 @@ def test_find_ls_fail(s3):
     assert out == out0
 
 
+def test_find_placeholder_only_dir(s3):
+    # a directory holding only its "key/" marker must still list as one
+    client = get_boto3_client()
+    client.put_object(Bucket=test_bucket_name, Key="find/e/", Body=b"")
+    path = f"{test_bucket_name}/find/e"
+    expected = s3.ls(path)
+
+    s3.invalidate_cache()
+    assert s3.find(f"{test_bucket_name}/find") == [path + "/"]
+    assert s3.isdir(path)
+    assert s3.ls(path) == expected
+
+
 def test_find_missing_ls(s3):
     # https://github.com/fsspec/s3fs/issues/988#issuecomment-3436727753
     BUCKET = test_bucket_name

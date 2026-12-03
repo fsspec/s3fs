@@ -1114,7 +1114,9 @@ class S3FileSystem(AsyncFileSystem):
 
         if not prefix:
             for k, v in thisdircache.items():
-                if k not in self.dircache and len(k) >= len(path):
+                # v is empty for a directory holding only its "key/" placeholder,
+                # which _isdir and _ls would read as "not a directory"
+                if v and k not in self.dircache and len(k) >= len(path):
                     self.dircache[k] = sorted(v, key=lambda x: x["name"])
         if withdirs:
             out = sorted(out + dirs, key=lambda x: x["name"])
