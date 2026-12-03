@@ -169,6 +169,42 @@ key_acls = {
 buck_acls = {"private", "public-read", "public-read-write", "authenticated-read"}
 
 
+def _retrieve_future_exception(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+async def _gather_or_cancel(coros):
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    gathered = asyncio.gather(*tasks)
+    try:
+        return await asyncio.shield(gathered)
+    except BaseException as original:
+        for task in tasks:
+            task.cancel()
+        drain = asyncio.ensure_future(asyncio.gather(*tasks, return_exceptions=True))
+        cancelled_again: asyncio.CancelledError | None = None
+        try:
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError as exc:
+                    cancelled_again = exc
+
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError as exc:
+                cancelled_again = exc
+        finally:
+            gathered.add_done_callback(_retrieve_future_exception)
+
+        # Finish cleanup before returning, and keep a later cancellation from
+        # being hidden by the first error.
+        if cancelled_again is not None:
+            raise cancelled_again
+        raise
+
+
 async def _error_wrapper(func, *, args=(), kwargs=None, retries):
     if kwargs is None:
         kwargs = {}
@@ -1438,8 +1474,8 @@ class S3FileSystem(AsyncFileSystem):
 
         buf = bytearray(content_length)
         for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
-            results = await asyncio.gather(
-                *[
+            results = await _gather_or_cancel(
+                [
                     _error_wrapper(_read_chunk, args=(start, end), retries=self.retries)
                     for start, end in ranges[batch_start:batch_stop]
                 ]
@@ -1674,8 +1710,8 @@ class S3FileSystem(AsyncFileSystem):
             f0.truncate(content_length)
 
             for batch_start, batch_stop in zip(inds[:-1], inds[1:]):
-                results = await asyncio.gather(
-                    *[
+                results = await _gather_or_cancel(
+                    [
                         _error_wrapper(
                             _download_chunk, args=(start, end), retries=self.retries
                         )

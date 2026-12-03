@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import errno
 import datetime
 from contextlib import contextmanager
@@ -1444,20 +1445,248 @@ def test_parallel_download_closes_bodies(tmp_path, monkeypatch, method, error):
         return len(data)
 
     monkeypatch.setattr(fs, "_size", size)
-    if method == "get_file":
-        download = fs._get_file(
-            "test/download", destination, chunksize=10, max_concurrency=2
-        )
-    else:
-        download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
-    if error is None:
-        result = asyncio.run(download)
-        assert (destination.read_bytes() if method == "get_file" else result) == data
-    else:
-        with pytest.raises(error):
-            asyncio.run(download)
+
+    async def run_download():
+        exception_contexts = _record_loop_exceptions() if error is not None else None
+        if method == "get_file":
+            download = fs._get_file(
+                "test/download", destination, chunksize=10, max_concurrency=2
+            )
+        else:
+            download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+        if error is None:
+            result = await download
+            assert (
+                destination.read_bytes() if method == "get_file" else result
+            ) == data
+        else:
+            with pytest.raises(error):
+                await download
+            await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(run_download())
     assert ranges == ["bytes=0-9", "bytes=10-16"]
     assert all(body.closed for body in bodies)
+
+
+def _record_loop_exceptions():
+    contexts = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: contexts.append(context)
+    )
+    return contexts
+
+
+async def _assert_no_loop_exceptions(contexts):
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    gc.collect()
+    assert not contexts
+
+
+@pytest.mark.parametrize("method", ["get_file", "cat_file"])
+def test_parallel_download_cancels_pending_chunks(tmp_path, monkeypatch, method):
+    data = b"parallel download"
+    bodies = []
+
+    class Body(io.BytesIO):
+        async def read(self, *args):
+            if self.getvalue() == data[:10]:
+                raise ValueError("failed read")
+            await asyncio.Event().wait()
+
+    async def get_object(method, **kwargs):
+        if "Range" in kwargs:
+            start, end = map(int, kwargs["Range"].removeprefix("bytes=").split("-"))
+            body = Body(data[start : end + 1])
+        else:
+            body = Body(data)
+        bodies.append(body)
+        return {"Body": body, "ContentLength": len(body.getvalue())}
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", get_object)
+
+    async def size(path):
+        return len(data)
+
+    monkeypatch.setattr(fs, "_size", size)
+
+    async def download():
+        exception_contexts = _record_loop_exceptions()
+        if method == "get_file":
+            coro = fs._get_file(
+                "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
+            )
+        else:
+            coro = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+        with pytest.raises(ValueError):
+            await coro
+        assert all(body.closed for body in bodies)
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(download())
+
+
+@pytest.mark.parametrize("method", ["get_file", "cat_file"])
+def test_parallel_download_parent_cancel_during_read_error_cleanup(
+    tmp_path, monkeypatch, method
+):
+    data = b"parallel download"
+    bodies = []
+    sibling_read_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    class Body(io.BytesIO):
+        async def read(self, *args):
+            if self.getvalue() == data[:10]:
+                await sibling_read_started.wait()
+                raise ValueError("failed read")
+
+            sibling_read_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await cleanup_gate.wait()
+                self.cleanup_finished = True
+                cleanup_finished.set()
+
+    async def get_object(method, **kwargs):
+        assert method == "get_object"
+        if "Range" in kwargs:
+            start, end = map(int, kwargs["Range"].removeprefix("bytes=").split("-"))
+            body = Body(data[start : end + 1])
+        else:
+            body = Body(data)
+        bodies.append(body)
+        return {"Body": body, "ContentLength": len(body.getvalue())}
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", get_object)
+
+    async def size(path):
+        return len(data)
+
+    monkeypatch.setattr(fs, "_size", size)
+
+    async def cancel_during_cleanup():
+        exception_contexts = _record_loop_exceptions()
+        if method == "get_file":
+            download = fs._get_file(
+                "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
+            )
+        else:
+            download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+
+        parent_task = asyncio.ensure_future(download)
+        await cleanup_started.wait()
+        parent_task.cancel()
+        cleanup_gate.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await parent_task
+
+        assert cleanup_finished.is_set()
+        assert all(body.closed for body in bodies)
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(cancel_during_cleanup())
+
+
+@pytest.mark.parametrize("method", ["get_file", "cat_file"])
+def test_parallel_download_parent_cancellation_finishes_cleanup(
+    tmp_path, monkeypatch, method
+):
+    data = b"parallel download"
+    read_bodies = []
+    reads_started = asyncio.Event()
+    cleanups_started = asyncio.Event()
+    cleanup_gates = [asyncio.Event(), asyncio.Event()]
+    cleanup_finished = [asyncio.Event(), asyncio.Event()]
+    read_count = 0
+    cleanup_count = 0
+    cleanup_cancellation_counts = [None, None]
+
+    class Body(io.BytesIO):
+        async def read(self, *args):
+            nonlocal read_count, cleanup_count
+            worker_index = read_count
+            read_count += 1
+            read_bodies.append(self)
+            if read_count == 2:
+                reads_started.set()
+
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_count += 1
+                cleanup_cancellation_counts[worker_index] = (
+                    asyncio.current_task().cancelling()
+                )
+                if cleanup_count == 2:
+                    cleanups_started.set()
+                await cleanup_gates[worker_index].wait()
+                self.cleanup_finished = True
+                cleanup_finished[worker_index].set()
+
+    async def get_object(method, **kwargs):
+        assert method == "get_object"
+        if "Range" in kwargs:
+            start, end = map(int, kwargs["Range"].removeprefix("bytes=").split("-"))
+            body = Body(data[start : end + 1])
+        else:
+            body = Body(data)
+        return {"Body": body, "ContentLength": len(data)}
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", get_object)
+
+    async def size(path):
+        return len(data)
+
+    monkeypatch.setattr(fs, "_size", size)
+
+    async def cancel_download():
+        exception_contexts = _record_loop_exceptions()
+        if method == "get_file":
+            download = fs._get_file(
+                "test/download", tmp_path / "download", chunksize=10, max_concurrency=2
+            )
+        else:
+            download = fs._cat_file("test/download", chunksize=10, max_concurrency=2)
+
+        parent_task = asyncio.ensure_future(download)
+        await reads_started.wait()
+        parent_task.cancel()
+        await cleanups_started.wait()
+
+        cleanup_gates[0].set()
+        await cleanup_finished[0].wait()
+        assert read_bodies[0].cleanup_finished
+        assert not getattr(read_bodies[1], "cleanup_finished", False)
+
+        parent_task.cancel()
+
+        # Let the completed first child notify gather and the parent task react
+        # before allowing its sibling's cleanup to finish.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        cleanup_gates[1].set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await parent_task
+
+        assert len(read_bodies) == 2
+        assert cleanup_cancellation_counts == [1, 1]
+        assert all(event.is_set() for event in cleanup_finished)
+        assert all(getattr(body, "cleanup_finished", False) for body in read_bodies)
+        assert all(body.closed for body in read_bodies)
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(cancel_download())
 
 
 @pytest.mark.parametrize("method", ["get_file", "cat_file"])
