@@ -87,6 +87,23 @@ This gives the chance to pass any credentials or other necessary
 arguments needed to s3fs.
 
 
+To read multiple CSV files with pandas, expand the pattern with
+``S3FileSystem.glob()`` and read each matching key. A single
+``pandas.read_csv()`` call is for one file. For example:
+
+.. code-block:: python
+
+   import pandas as pd
+   import s3fs
+
+   s3 = s3fs.S3FileSystem()
+   keys = sorted(s3.glob("s3://example-bucket/input/*.csv"))
+   frames = []
+   for key in keys:
+       with s3.open(key, "rb") as stream:
+           frames.append(pd.read_csv(stream))
+   frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
 Async
 -----
 
