@@ -171,18 +171,27 @@ async def _gather_or_cancel(coros):
     except BaseException as original:
         for task in tasks:
             task.cancel()
+        drain = asyncio.ensure_future(asyncio.gather(*tasks, return_exceptions=True))
+        cancelled_again: asyncio.CancelledError | None = None
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        except BaseException:
-            # A repeated cancellation can interrupt the drain, but the original
-            # gather still owns child outcomes and must not be left unobserved.
-            pass
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError as exc:
+                    cancelled_again = exc
+
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError as exc:
+                cancelled_again = exc
         finally:
-            if gathered.done():
-                _retrieve_future_exception(gathered)
-            else:
-                gathered.add_done_callback(_retrieve_future_exception)
-        raise original
+            gathered.add_done_callback(_retrieve_future_exception)
+
+        # Finish cleanup before returning, and keep a later cancellation from
+        # being hidden by the first error.
+        if cancelled_again is not None:
+            raise cancelled_again
+        raise
 
 
 async def _error_wrapper(func, *, args=(), kwargs=None, retries):
