@@ -3177,6 +3177,25 @@ def test_copy_rejects_versioned_destination(s3, monkeypatch, copy_mode):
     assert s3.cat_file(target) == data
 
 
+@pytest.mark.parametrize("size", [8, 10 * 2**20])
+def test_pipe_file_rejects_versioned_destination(s3, size):
+    s3 = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    target = versioned_bucket_name + "/target"
+    s3.pipe_file(target, b"original")
+    version_id = s3.info(target)["VersionId"]
+
+    with pytest.raises(ValueError, match="Cannot write to an explicit versioned file"):
+        s3.pipe_file(
+            f"{target}?versionId={version_id}", b"a" * size, chunksize=5 * 2**20
+        )
+
+    assert s3.cat_file(target) == b"original"
+    assert len(s3.object_version_info(target)) == 1
+    assert not s3.list_multipart_uploads(versioned_bucket_name)
+
+
 def test_etag_preserving_copy_of_older_version(s3):
     s3 = S3FileSystem(
         anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
