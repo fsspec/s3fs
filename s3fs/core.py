@@ -1498,7 +1498,9 @@ class S3FileSystem(AsyncFileSystem):
         mode=="create", exclusive write, is only known to work on AWS S3, and
         requires botocore>1.35.20
         """
-        bucket, key, _ = self.split_path(path)
+        bucket, key, version_id = self.split_path(path)
+        if version_id:
+            raise ValueError("Cannot write to an explicit versioned file!")
         concurrency = max_concurrency or self.max_concurrency
         size = len(data)
         if mode == "create":
