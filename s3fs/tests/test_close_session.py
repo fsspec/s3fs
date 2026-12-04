@@ -1,4 +1,7 @@
 import asyncio
+import gc
+import warnings
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -7,6 +10,7 @@ from aiobotocore.httpsession import AIOHTTPSession
 from fsspec.exceptions import FSTimeoutError
 
 from s3fs.core import S3FileSystem
+import s3fs.core
 
 
 def client_context(http_session):
@@ -89,3 +93,104 @@ def test_close_session_other_running_loop(monkeypatch, timeout):
 
     sync.assert_called_once_with(loop, s3.__aexit__, None, None, None, timeout=0.1)
     assert connector._close.call_count == int(timeout)
+
+
+def test_close_session_running_loop_retains_task_reference(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = False
+
+        async def aexit(*args):
+            nonlocal finished
+            started.set()
+            await release.wait()
+            finished = True
+
+        s3 = SimpleNamespace(__aexit__=aexit)
+        running_loop = asyncio.get_running_loop()
+        orig_create_task = running_loop.create_task
+        task_refs = []
+
+        def spy_create_task(coro, *args, **kwargs):
+            task = orig_create_task(coro, *args, **kwargs)
+            task_refs.append(weakref.ref(task))
+            return task
+
+        with monkeypatch.context() as mp:
+            mp.setattr(running_loop, "create_task", spy_create_task)
+            S3FileSystem.close_session(running_loop, s3)
+        await started.wait()
+        gc.collect()
+        assert task_refs and task_refs[0]() is not None
+        assert task_refs[0]() in s3fs.core._background_tasks
+        release.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert finished is True
+        assert not s3fs.core._background_tasks
+
+    asyncio.run(run())
+
+
+def test_close_session_from_different_running_loop_uses_sync(monkeypatch):
+    async def run():
+        other_loop = SimpleNamespace(is_running=lambda: True)
+        s3 = SimpleNamespace(__aexit__=AsyncMock())
+        sync = Mock()
+        monkeypatch.setattr("s3fs.core.sync", sync)
+
+        S3FileSystem.close_session(other_loop, s3)
+
+        sync.assert_called_once_with(
+            other_loop, s3.__aexit__, None, None, None, timeout=0.1
+        )
+        s3.__aexit__.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_close_session_sync_runtime_error_falls_back(monkeypatch):
+    loop = SimpleNamespace(is_running=lambda: True)
+    connector = Mock()
+    session = SimpleNamespace(closed=False, connector=connector)
+    s3 = client_context(SimpleNamespace(_sessions={None: session}))
+    s3.__aexit__ = AsyncMock()
+    sync = Mock(side_effect=RuntimeError("Loop is not running"))
+    monkeypatch.setattr("s3fs.core.sync", sync)
+
+    S3FileSystem.close_session(loop, s3)
+
+    sync.assert_called_once_with(loop, s3.__aexit__, None, None, None, timeout=0.1)
+    connector._close.assert_called_once_with()
+
+
+def test_close_session_create_task_runtime_error_closes_coro(monkeypatch):
+    connector = Mock()
+    session = SimpleNamespace(closed=False, connector=connector)
+    s3 = client_context(SimpleNamespace(_sessions={None: session}))
+    s3.__aexit__ = AsyncMock()
+
+    async def run():
+        running_loop = asyncio.get_running_loop()
+        sync = Mock()
+        monkeypatch.setattr("s3fs.core.sync", sync)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                running_loop,
+                "create_task",
+                Mock(side_effect=RuntimeError("Event loop is closed")),
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                S3FileSystem.close_session(running_loop, s3)
+                gc.collect()
+
+        assert not [w for w in caught if "was never awaited" in str(w.message)], (
+            f"Unexpected unawaited coroutine warning: {caught}"
+        )
+        sync.assert_not_called()
+        connector._close.assert_called_once_with()
+
+    asyncio.run(run())
