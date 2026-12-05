@@ -1523,8 +1523,8 @@ class S3FileSystem(AsyncFileSystem):
             parts = []
             try:
                 for start, stop in zip(inds[:-1], inds[1:]):
-                    out = await asyncio.gather(
-                        *[
+                    out = await _gather_or_cancel(
+                        [
                             self._call_s3(
                                 "upload_part",
                                 Bucket=bucket,
@@ -1664,8 +1664,8 @@ class S3FileSystem(AsyncFileSystem):
             if not chunks:
                 break
             out.extend(
-                await asyncio.gather(
-                    *[
+                await _gather_or_cancel(
+                    [
                         _upload_chunk(chunk, len(out) + i)
                         for i, chunk in enumerate(chunks, 1)
                     ]
