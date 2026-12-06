@@ -2923,6 +2923,56 @@ def test_requester_pays_makedirs_uses_object_listing():
     assert "create_bucket" not in s3.calls
 
 
+def test_makedirs_cross_account_permission_error():
+    class CrossAccountWriteOnlyS3FileSystem(S3FileSystem):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = []
+
+        async def _call_s3(self, method, *akwarglist, **kwargs):
+            self.calls.append(method)
+            raise PermissionError("Access Denied")
+
+    s3 = CrossAccountWriteOnlyS3FileSystem(
+        client_kwargs={"endpoint_url": endpoint_uri},
+        skip_instance_cache=True,
+    )
+    # exist_ok=True (used by fsspec.open(..., mode="w")) should not fail on CreateBucket
+    s3.makedirs("cross-account-bucket/prefix", exist_ok=True)
+    assert "create_bucket" in s3.calls
+
+    # exist_ok=False and explicit mkdir must still surface PermissionError
+    with pytest.raises(PermissionError):
+        s3.makedirs("cross-account-bucket/prefix", exist_ok=False)
+    with pytest.raises(PermissionError):
+        s3.mkdir("cross-account-bucket")
+
+
+def test_mkdir_skips_probes_when_bucket_subpath_in_dircache():
+    class RecordingS3FileSystem(S3FileSystem):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls = []
+
+        async def _call_s3(self, method, *akwarglist, **kwargs):
+            self.calls.append(method)
+            raise PermissionError("Access Denied")
+
+    s3 = RecordingS3FileSystem(
+        client_kwargs={"endpoint_url": endpoint_uri},
+        skip_instance_cache=True,
+    )
+    s3.dircache["cross-account-bucket/prefix"] = [
+        {"name": "cross-account-bucket/prefix/existing.csv", "type": "file", "size": 10}
+    ]
+    s3.mkdir("cross-account-bucket/prefix/nested", create_parents=True)
+    assert s3.calls == []
+
+    with pytest.raises(FileExistsError):
+        s3.mkdir("cross-account-bucket")
+    assert s3.calls == []
+
+
 def test_credentials():
     s3 = S3FileSystem(
         key="foo", secret="foo", client_kwargs={"endpoint_url": endpoint_uri}
