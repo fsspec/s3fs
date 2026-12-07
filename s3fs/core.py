@@ -1549,6 +1549,15 @@ class S3FileSystem(AsyncFileSystem):
                     **match,
                 )
                 self.invalidate_cache(path)
+            except asyncio.CancelledError:
+                # Best effort: clean up the upload, but let the cancellation propagate.
+                try:
+                    await self._abort_mpu(bucket, key, mpu["UploadId"])
+                except (Exception, asyncio.CancelledError) as e:
+                    logger.debug(
+                        "Failed to abort multipart upload %s: %s", mpu["UploadId"], e
+                    )
+                raise
             except Exception:
                 await self._abort_mpu(bucket, key, mpu["UploadId"])
                 raise
@@ -1621,6 +1630,18 @@ class S3FileSystem(AsyncFileSystem):
                         MultipartUpload={"Parts": parts},
                         **match,
                     )
+                except asyncio.CancelledError:
+                    # Best effort: clean up the upload, but let the cancellation
+                    # propagate.
+                    try:
+                        await self._abort_mpu(bucket, key, mpu["UploadId"])
+                    except (Exception, asyncio.CancelledError) as e:
+                        logger.debug(
+                            "Failed to abort multipart upload %s: %s",
+                            mpu["UploadId"],
+                            e,
+                        )
+                    raise
                 except Exception:
                     await self._abort_mpu(bucket, key, mpu["UploadId"])
                     raise
