@@ -151,7 +151,15 @@ def translate_boto_error(error, message=None, set_cause=True, *args, **kwargs):
         constructor = ERROR_CODE_TO_EXCEPTION.get(code)
     if constructor:
         if not message:
-            message = error_response["Error"].get("Message", str(error))
+            message = error_response["Error"].get("Message")
+            if message is None:
+                message = str(error)
+            if code == "InvalidObjectState":
+                storage_class = error_response.get("StorageClass") or error_response[
+                    "Error"
+                ].get("StorageClass")
+                if storage_class:
+                    message = f"{message} (storage class: {storage_class})"
         custom_exc = constructor(message, *args, **kwargs)
     else:
         # No match found, wrap this in an IOError with the appropriate message.
