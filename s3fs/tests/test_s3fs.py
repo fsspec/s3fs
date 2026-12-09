@@ -1858,7 +1858,7 @@ def test_parallel_upload_aborts_after_caller_cancel(tmp_path, monkeypatch, metho
     async def upload():
         exception_contexts = _record_loop_exceptions()
         task = asyncio.ensure_future(_upload_coro(fs, method, tmp_path, b"x" * 30))
-        await cleanups_started.wait()
+        await asyncio.wait_for(cleanups_started.wait(), timeout=10)
         task.cancel()
         cleanup_gate.set()
         with pytest.raises(asyncio.CancelledError):
