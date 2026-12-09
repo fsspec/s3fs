@@ -1734,6 +1734,148 @@ def test_parallel_download_retries_interrupted_read(tmp_path, monkeypatch, metho
     assert all(body.closed for body in bodies)
 
 
+def _upload_coro(fs, method, tmp_path, data):
+    if method == "put_file":
+        source = tmp_path / "upload"
+        source.write_bytes(data)
+        return fs._put_file(source, "test/upload", chunksize=10, max_concurrency=3)
+    return fs._pipe_file("test/upload", data, chunksize=10, max_concurrency=3)
+
+
+@pytest.mark.parametrize("method", ["put_file", "pipe_file"])
+def test_parallel_upload_cancels_pending_parts(tmp_path, monkeypatch, method):
+    pending = set()
+    calls = []
+    aborted_with_pending = []
+    siblings_started = asyncio.Event()
+
+    async def call_s3(method, **kwargs):
+        calls.append(method)
+        if method == "create_multipart_upload":
+            return {"UploadId": "u"}
+        if method == "upload_part":
+            part = kwargs["PartNumber"]
+            if part == 1:
+                await siblings_started.wait()
+                raise OSError("failed part")
+            pending.add(part)
+            if len(pending) == 2:
+                siblings_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                pending.discard(part)
+        if method == "abort_multipart_upload":
+            aborted_with_pending.append(set(pending))
+            return {}
+        raise AssertionError(method)
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+
+    async def upload():
+        exception_contexts = _record_loop_exceptions()
+        with pytest.raises(OSError):
+            await _upload_coro(fs, method, tmp_path, b"x" * 30)
+        assert aborted_with_pending == [set()]
+        assert "complete_multipart_upload" not in calls
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(upload())
+
+
+@pytest.mark.parametrize("method", ["put_file", "pipe_file"])
+def test_parallel_upload_completes_parts_in_order(tmp_path, monkeypatch, method):
+    calls = []
+    completed = []
+
+    async def call_s3(method, **kwargs):
+        calls.append(method)
+        if method == "create_multipart_upload":
+            return {"UploadId": "u"}
+        if method == "upload_part":
+            part = kwargs["PartNumber"]
+            await asyncio.sleep(0.01 * (4 - part))
+            return {"ETag": f"e{part}"}
+        if method == "complete_multipart_upload":
+            completed.append(kwargs["MultipartUpload"]["Parts"])
+            return {}
+        raise AssertionError(method)
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    asyncio.run(_upload_coro(fs, method, tmp_path, b"x" * 30))
+    assert completed == [
+        [
+            {"PartNumber": 1, "ETag": "e1"},
+            {"PartNumber": 2, "ETag": "e2"},
+            {"PartNumber": 3, "ETag": "e3"},
+        ]
+    ]
+    assert "abort_multipart_upload" not in calls
+
+
+@pytest.mark.parametrize("method", ["put_file", "pipe_file"])
+def test_parallel_upload_aborts_after_caller_cancel(tmp_path, monkeypatch, method):
+    pending = set()
+    calls = []
+    aborted_with_pending = []
+    cleaning_up = set()
+    siblings_started = asyncio.Event()
+    cleanups_started = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+
+    async def call_s3(method, **kwargs):
+        calls.append(method)
+        if method == "create_multipart_upload":
+            return {"UploadId": "u"}
+        if method == "upload_part":
+            part = kwargs["PartNumber"]
+            if part == 1:
+                await siblings_started.wait()
+                raise OSError("failed part")
+            pending.add(part)
+            if len(pending) == 2:
+                siblings_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # hold the cleanup so the caller can cancel while draining
+                cleaning_up.add(part)
+                if len(cleaning_up) == 2:
+                    cleanups_started.set()
+                await cleanup_gate.wait()
+                pending.discard(part)
+        if method == "abort_multipart_upload":
+            await asyncio.sleep(0)
+            aborted_with_pending.append(set(pending))
+            return {}
+        raise AssertionError(method)
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+
+    async def upload():
+        exception_contexts = _record_loop_exceptions()
+        task = asyncio.ensure_future(_upload_coro(fs, method, tmp_path, b"x" * 30))
+        try:
+            await asyncio.wait_for(cleanups_started.wait(), timeout=10)
+            task.cancel()
+            cleanup_gate.set()
+            # asyncio.wait leaves the task alone on timeout, unlike wait_for
+            await asyncio.wait({task}, timeout=10)
+            assert task.done()
+            assert task.cancelled()
+        finally:
+            # never leave the sibling parts blocked, or asyncio.run hangs
+            cleanup_gate.set()
+        assert aborted_with_pending == [set()]
+        assert "complete_multipart_upload" not in calls
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(upload())
+
+
 @pytest.mark.parametrize("size", [2**10, 10 * 2**20])
 def test_put_file_with_callback(s3, tmpdir, size):
     test_file = str(tmpdir.join("test.json"))
