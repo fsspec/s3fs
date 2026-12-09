@@ -1858,11 +1858,17 @@ def test_parallel_upload_aborts_after_caller_cancel(tmp_path, monkeypatch, metho
     async def upload():
         exception_contexts = _record_loop_exceptions()
         task = asyncio.ensure_future(_upload_coro(fs, method, tmp_path, b"x" * 30))
-        await asyncio.wait_for(cleanups_started.wait(), timeout=10)
-        task.cancel()
-        cleanup_gate.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            await asyncio.wait_for(cleanups_started.wait(), timeout=10)
+            task.cancel()
+            cleanup_gate.set()
+            # asyncio.wait leaves the task alone on timeout, unlike wait_for
+            await asyncio.wait({task}, timeout=10)
+            assert task.done()
+            assert task.cancelled()
+        finally:
+            # never leave the sibling parts blocked, or asyncio.run hangs
+            cleanup_gate.set()
         assert aborted_with_pending == [set()]
         assert "complete_multipart_upload" not in calls
         await _assert_no_loop_exceptions(exception_contexts)
