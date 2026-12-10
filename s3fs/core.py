@@ -2910,7 +2910,7 @@ class S3File(AbstractBufferedFile):
             )
 
         except OSError as ex:
-            if ex.args[0] == errno.EINVAL and "pre-conditions" in ex.args[1]:
+            if _is_precondition_failure(ex):
                 raise FileExpired(
                     filename=self.details["name"], e_tag=self.details.get("ETag")
                 ) from ex
@@ -3063,6 +3063,19 @@ class S3AsyncStreamedFile(AbstractAsyncStreamedFile):
         out = await self.r.read(length)
         self.loc += len(out)
         return out
+
+
+def _is_precondition_failure(ex):
+    """Whether a read failed because its If-Match precondition did not hold"""
+    cause = ex.__cause__
+    if isinstance(cause, ClientError):
+        code = cause.response.get("Error", {}).get("Code")
+        return code in ("PreconditionFailed", "412")
+    return (
+        len(ex.args) > 1
+        and ex.args[0] == errno.EINVAL
+        and "pre-conditions" in str(ex.args[1])
+    )
 
 
 def _fetch_range(fs, bucket, key, version_id, start, end, req_kw=None, details=None):
