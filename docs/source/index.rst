@@ -426,9 +426,11 @@ will also accept and forward keyword arguments to the underlying calls.  The
 most recently specified argument is applied last in the case where both
 ``s3_additional_kwargs`` and a method's ``**kwargs`` are used.
 
-The ``s3.utils.SSEParams`` provides some convenient helpers for the serverside
+The ``s3fs.utils.SSEParams`` provides some convenient helpers for the serverside
 encryption parameters in particular.  An instance can be passed instead of a
-regular python dictionary as the ``s3_additional_kwargs`` parameter.
+regular python dictionary as the ``s3_additional_kwargs`` parameter. Its values
+are read when the filesystem is created; create a new instance rather than
+changing one that is already in use.
 
 
 Bucket Version Awareness

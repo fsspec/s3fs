@@ -2208,6 +2208,30 @@ def test_write_small_secure(s3):
     sync(s3.loop, s3.s3.head_object, Bucket="mybucket", Key="test")
 
 
+def test_sse_params_as_additional_kwargs(s3):
+    # docs: an SSEParams instance can be passed instead of a dict
+    fs = S3FileSystem(
+        s3_additional_kwargs=SSEParams(server_side_encryption="AES256"),
+        skip_instance_cache=True,
+        client_kwargs={"endpoint_url": endpoint_uri},
+    )
+    path = test_bucket_name + "/sse-params"
+    fs.pipe_file(path, b"one")
+    with fs.open(path + "2", "wb") as f:
+        f.write(b"two")
+    assert fs.cat_file(path) == b"one"
+    with s3fs.core.S3File(
+        fs,
+        path + "3",
+        "wb",
+        s3_additional_kwargs=SSEParams(server_side_encryption="AES256"),
+    ) as f:
+        f.write(b"three")
+    for key in ("sse-params", "sse-params2", "sse-params3"):
+        head = sync(fs.loop, fs.s3.head_object, Bucket=test_bucket_name, Key=key)
+        assert head["ServerSideEncryption"] == "AES256"
+
+
 def test_write_large_secure(s3):
     # build our own s3fs with the relevant additional kwarg
     s3 = S3FileSystem(
