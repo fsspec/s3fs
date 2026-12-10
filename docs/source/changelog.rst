@@ -6,6 +6,7 @@ Unreleased
 
 - Accept ``s3://`` URLs and trailing slashes for the bucket in ``rmdir``, and ``s3://`` URLs for the source files in ``merge``.
 - Preserve per-call request options when recursively changing object ACLs.
+- Let an ``ACL`` passed to ``open`` override an ``ACL`` set in the filesystem's ``s3_additional_kwargs``; the filesystem default (for example ``public-read``) used to win, so files opened with ``ACL="private"`` were written with the default ACL. Like ``acl=``, such an ``ACL`` is now checked against the known canned ACLs.
 - Honor object version selectors in async streamed reads.
 
 - Preserve exclusive-create conditions and file options when committing empty files.

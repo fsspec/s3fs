@@ -2196,6 +2196,26 @@ def test_write_limit(s3):
     assert s3.info(test_bucket_name + "/test")["size"] == payload_size
 
 
+@pytest.mark.parametrize("size", [0, 5, 6 * 2**20])
+def test_open_acl_overrides_filesystem_default(s3, size):
+    fs = S3FileSystem(
+        s3_additional_kwargs={"ACL": "public-read"},
+        skip_instance_cache=True,
+        client_kwargs={"endpoint_url": endpoint_uri},
+    )
+    path = test_bucket_name + "/acl-override"
+    with fs.open(path, "wb", block_size=5 * 2**20, ACL="private") as f:
+        f.write(b"a" * size)
+    grants = sync(
+        s3.loop, s3.s3.get_object_acl, Bucket=test_bucket_name, Key="acl-override"
+    )
+    assert not [
+        g for g in grants["Grants"] if "AllUsers" in g["Grantee"].get("URI", "")
+    ]
+    with pytest.raises(ValueError):
+        fs.open(path, "wb", ACL="not-an-acl")
+
+
 def test_write_small_secure(s3):
     s3 = S3FileSystem(
         s3_additional_kwargs={"ServerSideEncryption": "aws:kms"},
