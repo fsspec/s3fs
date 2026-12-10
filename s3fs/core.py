@@ -1165,7 +1165,10 @@ class S3FileSystem(AsyncFileSystem):
         if not path:
             raise ValueError
         bucket, key, _ = self.split_path(path)
-        if await self._exists(bucket):
+        if any(
+            name.split("/", 1)[0] == bucket and entries
+            for name, entries in self.dircache.items()
+        ) or await self._exists(bucket):
             if not key:
                 # requested to create bucket, but bucket already exist
                 raise FileExistsError
@@ -1200,7 +1203,9 @@ class S3FileSystem(AsyncFileSystem):
     async def _makedirs(self, path, exist_ok=False):
         try:
             await self._mkdir(path, create_parents=True)
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
+            # PermissionError here allows for cases where user can only see some
+            # of the bucket in question (e.g. cross-account writes without CreateBucket)
             if exist_ok:
                 pass
             else:
