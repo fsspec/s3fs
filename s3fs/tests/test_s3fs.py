@@ -4659,3 +4659,29 @@ def test_rm_multiple_buckets(s3):
 
     assert not any(s3.exists(path) for path in paths)
     assert s3.cat(untouched) == b"keep"
+
+
+def test_debug_log_redacts_sse_customer_key(s3, caplog):
+    key = "K" * 32
+    source_key = "S" * 32
+    sse = {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": key}
+    path = test_bucket_name + "/sse-c-log"
+    fs = S3FileSystem(
+        s3_additional_kwargs=sse,
+        skip_instance_cache=True,
+        client_kwargs={"endpoint_url": endpoint_uri},
+    )
+    with caplog.at_level("DEBUG", logger="s3fs"):
+        s3.pipe_file(path, b"data", **sse)
+        with s3.open(path + "2", "wb", **sse) as f:
+            f.write(b"data")
+        with s3.open(path + "3", "wb", block_size=5 * 2**20, **sse) as f:
+            f.write(b"a" * (6 * 2**20))  # multipart upload
+        with fs.open(path + "4", "wb") as f:
+            f.write(b"data")
+        s3.copy(path, path + "5", CopySourceSSECustomerKey=source_key, **sse)
+    assert "CALL: put_object" in caplog.text
+    assert "CALL: upload_part" in caplog.text
+    assert key not in caplog.text
+    assert source_key not in caplog.text
+    assert "<redacted>" in caplog.text

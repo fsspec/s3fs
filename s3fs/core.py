@@ -263,6 +263,25 @@ async def _error_wrapper(func, *, args=(), kwargs=None, retries):
     raise err
 
 
+# Request parameters that carry key material and must not be logged.
+_SECRET_PARAMS = {
+    "SSECustomerKey",
+    "CopySourceSSECustomerKey",
+    "SSEKMSEncryptionContext",
+}
+
+
+def _redact_for_log(kwargs):
+    """Copy of request kwargs for debug logging, without body or key material."""
+    if not isinstance(kwargs, dict):
+        return kwargs
+    return {
+        k: "<redacted>" if k in _SECRET_PARAMS else v
+        for k, v in kwargs.items()
+        if k != "Body"
+    }
+
+
 def version_id_kw(version_id):
     """Helper to make versionId kwargs.
 
@@ -506,9 +525,13 @@ class S3FileSystem(AsyncFileSystem):
         await self.set_session()
         s3 = await self.get_s3(kwargs.get("Bucket"))
         method = getattr(s3, method)
-        kw2 = kwargs.copy()
-        kw2.pop("Body", None)
-        logger.debug("CALL: %s - %s - %s", method.__name__, akwarglist, kw2)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "CALL: %s - %s - %s",
+                method.__name__,
+                tuple(_redact_for_log(kw) for kw in akwarglist),
+                _redact_for_log(kwargs),
+            )
         additional_kwargs = self._get_s3_method_kwargs(method, *akwarglist, **kwargs)
         return await _error_wrapper(
             method, kwargs=additional_kwargs, retries=self.retries

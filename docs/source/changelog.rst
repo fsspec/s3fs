@@ -20,6 +20,7 @@ Unreleased
 - Return empty ``cat_file`` slices for ranges at or past the end of an object, and for ranged reads of zero-byte objects, instead of raising ``InvalidRange``.
 - Cancel and await the remaining chunk requests when a parallel download fails, so their response bodies are closed.
 - Cancel and await the remaining part uploads when a parallel ``put_file`` or multipart ``pipe_file`` part fails, before aborting the multipart upload, and still abort it when the caller cancels.
+- Redact SSE-C keys (``SSECustomerKey``, ``CopySourceSSECustomerKey``) and ``SSEKMSEncryptionContext`` from the ``CALL:`` debug log, which also logged per-file request options.
 
 - Preserve missing-version errors instead of falling back to a directory (#886)
 - Raise translated errors when S3 reports per-object failures for bulk deletes (#838)
