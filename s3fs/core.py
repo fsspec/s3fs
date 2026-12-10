@@ -878,6 +878,8 @@ class S3FileSystem(AsyncFileSystem):
 
         acl = (
             acl
+            # a per-call ACL overrides the filesystem default
+            or kwargs.get("ACL", False)
             or self.s3_additional_kwargs.get("ACL", False)
             or self.s3_additional_kwargs.get("acl", False)
         )
