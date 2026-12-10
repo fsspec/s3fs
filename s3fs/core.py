@@ -33,7 +33,13 @@ from botocore.exceptions import ClientError, HTTPClientError, ParamValidationErr
 from botocore.parsers import ResponseParserError
 
 from s3fs.errors import translate_boto_error
-from s3fs.utils import S3BucketRegionCache, ParamKwargsHelper, _get_brange, FileExpired
+from s3fs.utils import (
+    S3BucketRegionCache,
+    ParamKwargsHelper,
+    SSEParams,
+    _get_brange,
+    FileExpired,
+)
 
 # ClientPayloadError can be thrown during an incomplete read. aiohttp is a dependency of
 # aiobotocore, we guard the import here in case this dependency is replaced in a future version
@@ -470,6 +476,9 @@ class S3FileSystem(AsyncFileSystem):
         self.config_kwargs = config_kwargs or {}
         self.requester_pays = requester_pays
         self.req_kw = {"RequestPayer": "requester"} if requester_pays else {}
+        if isinstance(s3_additional_kwargs, SSEParams):
+            # documented alternative to a dict of SSE parameters
+            s3_additional_kwargs = s3_additional_kwargs.to_kwargs()
         self.s3_additional_kwargs = s3_additional_kwargs or {}
         self.use_ssl = use_ssl
         self.cache_regions = cache_regions
@@ -2745,6 +2754,8 @@ class S3File(AbstractBufferedFile):
         self.mpu = None
         self.parts = None
         self.fill_cache = fill_cache
+        if isinstance(s3_additional_kwargs, SSEParams):
+            s3_additional_kwargs = s3_additional_kwargs.to_kwargs()
         self.s3_additional_kwargs = s3_additional_kwargs or {}
         self.req_kw = {"RequestPayer": "requester"} if requester_pays else {}
         self._request_payer_kw = {"RequestPayer": self.req_kw.get("RequestPayer")}
