@@ -157,6 +157,20 @@ _COPY_KWARGS = [
     "Metadata",
 ]
 
+# Request options a multipart copy has to repeat on every upload_part_copy
+_COPY_PART_KWARGS = [
+    "CopySourceIfMatch",
+    "CopySourceIfNoneMatch",
+    "CopySourceIfModifiedSince",
+    "CopySourceIfUnmodifiedSince",
+    "SSECustomerAlgorithm",
+    "SSECustomerKey",
+    "SSECustomerKeyMD5",
+    "CopySourceSSECustomerAlgorithm",
+    "CopySourceSSECustomerKey",
+    "CopySourceSSECustomerKeyMD5",
+]
+
 key_acls = {
     "private",
     "public-read",
@@ -2352,6 +2366,7 @@ class S3FileSystem(AsyncFileSystem):
         mpu = await self._call_s3(
             "create_multipart_upload", Bucket=bucket2, Key=key2, **kwargs
         )
+        part_kw = {k: kwargs[k] for k in _COPY_PART_KWARGS if k in kwargs}
         part_infos = await asyncio.gather(
             *[
                 self._call_s3(
@@ -2381,6 +2396,7 @@ class S3FileSystem(AsyncFileSystem):
                 UploadId=mpu["UploadId"],
                 CopySource=path1,
                 CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
+                **part_kw,
             )
             parts.append({"PartNumber": i, "ETag": part["CopyPartResult"]["ETag"]})
             brange_first += part_size
@@ -2407,6 +2423,7 @@ class S3FileSystem(AsyncFileSystem):
         mpu = await self._call_s3(
             "create_multipart_upload", Bucket=bucket, Key=key, **kwargs
         )
+        part_kw = {k: kwargs[k] for k in _COPY_PART_KWARGS if k in kwargs}
         # attempting to do the following calls concurrently with gather causes
         # occasional "upload is smaller than the minimum allowed"
         out = [
@@ -2418,6 +2435,7 @@ class S3FileSystem(AsyncFileSystem):
                 UploadId=mpu["UploadId"],
                 CopySource=self._strip_protocol(path1),
                 CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
+                **part_kw,
             )
             for i, (brange_first, brange_last) in enumerate(_get_brange(size, block))
         ]
@@ -2716,6 +2734,7 @@ class S3File(AbstractBufferedFile):
     retries = 5
     part_min = 5 * 2**20
     part_max = 5 * 2**30
+    _upload_failed = False
 
     def __init__(
         self,
@@ -2848,15 +2867,19 @@ class S3File(AbstractBufferedFile):
         if self.append_block:
             # use existing data in key when appending,
             # and block is big enough
-            out = self._call_s3(
-                "upload_part_copy",
-                self.s3_additional_kwargs,
-                Bucket=self.bucket,
-                Key=self.key,
-                PartNumber=1,
-                UploadId=self.mpu["UploadId"],
-                CopySource=self.path,
-            )
+            try:
+                out = self._call_s3(
+                    "upload_part_copy",
+                    self.s3_additional_kwargs,
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    PartNumber=1,
+                    UploadId=self.mpu["UploadId"],
+                    CopySource=self.path,
+                )
+            except BaseException:
+                self._abort_failed_upload()
+                raise
             self.parts.append({"PartNumber": 1, "ETag": out["CopyPartResult"]["ETag"]})
 
     def metadata(self, refresh=False, **kwargs):
@@ -2918,6 +2941,10 @@ class S3File(AbstractBufferedFile):
                 raise
 
     def _upload_chunk(self, final=False):
+        if self._upload_failed:
+            raise OSError(
+                f"Multipart upload of {self.path} was aborted by a failed part"
+            )
         bucket, key, _ = self.fs.split_path(self.path)
         logger.debug(
             "Upload for %s, final=%s, loc=%s, buffer loc=%s"
@@ -2961,13 +2988,18 @@ class S3File(AbstractBufferedFile):
 
             min_chunk = 1 if final else self.blocksize
             # TODO: concurrent here
-            if self.fs.fixed_upload_size:
-                # all chunks have fixed size, exception: last one can be smaller
-                while n_bytes_left() >= min_chunk:
-                    upload_part(self.buffer.read(self.blocksize))
-            else:
-                while n_bytes_left() >= min_chunk:
-                    upload_part(self.buffer.read(self.part_max))
+            try:
+                if self.fs.fixed_upload_size:
+                    # all chunks have fixed size, exception: last one can be smaller
+                    while n_bytes_left() >= min_chunk:
+                        upload_part(self.buffer.read(self.blocksize))
+                else:
+                    while n_bytes_left() >= min_chunk:
+                        upload_part(self.buffer.read(self.part_max))
+            except BaseException:
+                # the buffer is partly consumed, so a retry would duplicate data
+                self._abort_failed_upload()
+                raise
 
         if self.autocommit and final:
             self.commit()
@@ -3010,14 +3042,18 @@ class S3File(AbstractBufferedFile):
         else:
             logger.debug("Complete multi-part upload for %s " % self)
             part_info = {"Parts": self.parts}
-            write_result = self._call_s3(
-                "complete_multipart_upload",
-                Bucket=self.bucket,
-                Key=self.key,
-                UploadId=self.mpu["UploadId"],
-                MultipartUpload=part_info,
-                **match,
-            )
+            try:
+                write_result = self._call_s3(
+                    "complete_multipart_upload",
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    UploadId=self.mpu["UploadId"],
+                    MultipartUpload=part_info,
+                    **match,
+                )
+            except BaseException:
+                self._abort_failed_upload()
+                raise
 
         if self.fs.version_aware:
             self.version_id = write_result.get("VersionId")
@@ -3036,6 +3072,13 @@ class S3File(AbstractBufferedFile):
     def discard(self):
         self._abort_mpu()
         self.buffer = None  # file becomes unusable
+
+    def _abort_failed_upload(self):
+        self._upload_failed = True
+        try:
+            self._abort_mpu()
+        except Exception:
+            logger.exception("Could not abort multipart upload of %s", self)
 
     def _abort_mpu(self):
         if self.mpu:
