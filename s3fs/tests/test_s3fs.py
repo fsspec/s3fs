@@ -1876,6 +1876,48 @@ def test_parallel_upload_aborts_after_caller_cancel(tmp_path, monkeypatch, metho
     asyncio.run(upload())
 
 
+@pytest.mark.parametrize("abort_fails", [False, True])
+@pytest.mark.parametrize("method", ["managed", "preserve_etag"])
+def test_multipart_copy_aborts_after_caller_cancel(monkeypatch, method, abort_fails):
+    calls = []
+    copying = asyncio.Event()
+
+    async def call_s3(method, **kwargs):
+        calls.append(method)
+        if method == "create_multipart_upload":
+            return {"UploadId": "u"}
+        if method == "head_object":
+            return {"ContentLength": 5 * 2**20}
+        if method == "upload_part_copy":
+            copying.set()
+            await asyncio.Event().wait()
+        if method == "abort_multipart_upload":
+            if abort_fails:
+                raise OSError("abort failed")
+            return {}
+        raise AssertionError(method)
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+
+    async def copy():
+        exception_contexts = _record_loop_exceptions()
+        if method == "managed":
+            coro = fs._copy_managed("test/src", "test/dst", 10 * 2**20, block=5 * 2**20)
+        else:
+            coro = fs._copy_etag_preserved("test/src", "test/dst", 10 * 2**20, 2)
+        task = asyncio.ensure_future(coro)
+        await asyncio.wait_for(copying.wait(), timeout=10)
+        task.cancel()
+        await asyncio.wait({task}, timeout=10)
+        assert task.cancelled()
+        assert calls[-1] == "abort_multipart_upload"
+        assert "complete_multipart_upload" not in calls
+        await _assert_no_loop_exceptions(exception_contexts)
+
+    asyncio.run(copy())
+
+
 @pytest.mark.parametrize("size", [2**10, 10 * 2**20])
 def test_put_file_with_callback(s3, tmpdir, size):
     test_file = str(tmpdir.join("test.json"))
@@ -3625,6 +3667,37 @@ def test_copy_keeps_source_metadata(s3, monkeypatch, preserve_etag, managed_copy
     assert result["CacheControl"] == "max-age=60"
     assert result["Metadata"] == {"source": "upload"}
     assert s3.cat_file(target) == data
+
+
+@pytest.mark.parametrize(
+    "preserve_etag, fail",
+    [
+        (False, "upload_part_copy"),
+        (False, "complete_multipart_upload"),
+        (True, "head_object"),
+        (True, "upload_part_copy"),
+        (True, "complete_multipart_upload"),
+    ],
+)
+def test_failed_multipart_copy_aborts_upload(s3, monkeypatch, preserve_etag, fail):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/multipart-source"
+    target = test_bucket_name + "/multipart-target"
+    s3.pipe_file(source, b"a" * (10 * 2**20), chunksize=5 * 2**20)
+    call_s3 = s3._call_s3
+
+    async def failing_call_s3(method, *args, **kwargs):
+        # head_object with PartNumber is only called after the upload is created
+        if method == fail and (method != "head_object" or "PartNumber" in kwargs):
+            raise OSError("injected failure")
+        return await call_s3(method, *args, **kwargs)
+
+    monkeypatch.setattr(s3, "_call_s3", failing_call_s3)
+    with pytest.raises(OSError, match="injected failure"):
+        s3.cp_file(source, target, preserve_etag=preserve_etag)
+    monkeypatch.undo()
+    assert not s3.list_multipart_uploads(test_bucket_name)
+    assert not s3.exists(target)
 
 
 def test_sync_from_wihin_async(s3):
