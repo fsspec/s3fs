@@ -1876,6 +1876,7 @@ class S3FileSystem(AsyncFileSystem):
                         return out[0]
                     return {"name": path, "size": 0, "type": "directory"}
         head_error = None
+        head_not_found = None
         if key:
             try:
                 out = await self._call_s3(
@@ -1902,7 +1903,7 @@ class S3FileSystem(AsyncFileSystem):
                     raise FileNotFoundError(
                         f"{fullpath} (version_id={version_id})"
                     ) from e
-                pass
+                head_not_found = e
             except PermissionError as e:
                 if version_id is not None:
                     raise
@@ -1910,7 +1911,7 @@ class S3FileSystem(AsyncFileSystem):
                 # HeadObject for key itself. Check for a directory before failing.
                 head_error = e
             except ClientError as e:
-                raise translate_boto_error(e, set_cause=False)
+                raise translate_boto_error(e)
         else:
             try:
                 out = await self._call_s3("head_bucket", Bucket=bucket)
@@ -1922,7 +1923,7 @@ class S3FileSystem(AsyncFileSystem):
                     "VersionId": out.get("VersionId"),
                 }
             except ClientError as e:
-                raise translate_boto_error(e, set_cause=False)
+                raise translate_boto_error(e)
 
         try:
             # We check to see if the path is a directory by attempting to list its
@@ -1949,13 +1950,17 @@ class S3FileSystem(AsyncFileSystem):
 
             if head_error is not None:
                 raise head_error
+            if head_not_found is not None:
+                raise FileNotFoundError(path) from (
+                    head_not_found.__cause__ or head_not_found
+                )
             raise FileNotFoundError(path)
         except FileNotFoundError:
             if head_error is not None:
                 raise head_error
             raise
         except ClientError as e:
-            raise translate_boto_error(e, set_cause=False)
+            raise translate_boto_error(e)
         except ParamValidationError as e:
             raise ValueError("Failed to list path %r: %s" % (path, e))
 
