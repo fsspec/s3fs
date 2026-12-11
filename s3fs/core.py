@@ -2352,46 +2352,59 @@ class S3FileSystem(AsyncFileSystem):
         mpu = await self._call_s3(
             "create_multipart_upload", Bucket=bucket2, Key=key2, **kwargs
         )
-        part_infos = await asyncio.gather(
-            *[
-                self._call_s3(
-                    "head_object",
-                    Bucket=bucket1,
-                    Key=key1,
+        try:
+            part_infos = await _gather_or_cancel(
+                [
+                    self._call_s3(
+                        "head_object",
+                        Bucket=bucket1,
+                        Key=key1,
+                        PartNumber=i,
+                        **version_id_kw(version1),
+                    )
+                    for i in range(1, total_parts + 1)
+                ]
+            )
+
+            parts = []
+            brange_first = 0
+            for i, part_info in enumerate(part_infos, 1):
+                part_size = part_info["ContentLength"]
+                brange_last = brange_first + part_size - 1
+                if brange_last > size:
+                    brange_last = size - 1
+
+                part = await self._call_s3(
+                    "upload_part_copy",
+                    Bucket=bucket2,
+                    Key=key2,
                     PartNumber=i,
-                    **version_id_kw(version1),
+                    UploadId=mpu["UploadId"],
+                    CopySource=path1,
+                    CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
                 )
-                for i in range(1, total_parts + 1)
-            ]
-        )
+                parts.append({"PartNumber": i, "ETag": part["CopyPartResult"]["ETag"]})
+                brange_first += part_size
 
-        parts = []
-        brange_first = 0
-        for i, part_info in enumerate(part_infos, 1):
-            part_size = part_info["ContentLength"]
-            brange_last = brange_first + part_size - 1
-            if brange_last > size:
-                brange_last = size - 1
-
-            part = await self._call_s3(
-                "upload_part_copy",
+            await self._call_s3(
+                "complete_multipart_upload",
                 Bucket=bucket2,
                 Key=key2,
-                PartNumber=i,
                 UploadId=mpu["UploadId"],
-                CopySource=path1,
-                CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
+                MultipartUpload={"Parts": parts},
             )
-            parts.append({"PartNumber": i, "ETag": part["CopyPartResult"]["ETag"]})
-            brange_first += part_size
-
-        await self._call_s3(
-            "complete_multipart_upload",
-            Bucket=bucket2,
-            Key=key2,
-            UploadId=mpu["UploadId"],
-            MultipartUpload={"Parts": parts},
-        )
+        except asyncio.CancelledError:
+            # Best effort: clean up the upload, but let the cancellation propagate.
+            try:
+                await self._abort_mpu(bucket2, key2, mpu["UploadId"])
+            except (Exception, asyncio.CancelledError) as e:
+                logger.debug(
+                    "Failed to abort multipart upload %s: %s", mpu["UploadId"], e
+                )
+            raise
+        except Exception:
+            await self._abort_mpu(bucket2, key2, mpu["UploadId"])
+            raise
         self.invalidate_cache(path2)
 
     async def _copy_managed(self, path1, path2, size, block=50 * 2**20, **kwargs):
@@ -2407,31 +2420,46 @@ class S3FileSystem(AsyncFileSystem):
         mpu = await self._call_s3(
             "create_multipart_upload", Bucket=bucket, Key=key, **kwargs
         )
-        # attempting to do the following calls concurrently with gather causes
-        # occasional "upload is smaller than the minimum allowed"
-        out = [
+        try:
+            # attempting to do the following calls concurrently with gather causes
+            # occasional "upload is smaller than the minimum allowed"
+            out = [
+                await self._call_s3(
+                    "upload_part_copy",
+                    Bucket=bucket,
+                    Key=key,
+                    PartNumber=i + 1,
+                    UploadId=mpu["UploadId"],
+                    CopySource=self._strip_protocol(path1),
+                    CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
+                )
+                for i, (brange_first, brange_last) in enumerate(
+                    _get_brange(size, block)
+                )
+            ]
+            parts = [
+                {"PartNumber": i + 1, "ETag": o["CopyPartResult"]["ETag"]}
+                for i, o in enumerate(out)
+            ]
             await self._call_s3(
-                "upload_part_copy",
+                "complete_multipart_upload",
                 Bucket=bucket,
                 Key=key,
-                PartNumber=i + 1,
                 UploadId=mpu["UploadId"],
-                CopySource=self._strip_protocol(path1),
-                CopySourceRange="bytes=%i-%i" % (brange_first, brange_last),
+                MultipartUpload={"Parts": parts},
             )
-            for i, (brange_first, brange_last) in enumerate(_get_brange(size, block))
-        ]
-        parts = [
-            {"PartNumber": i + 1, "ETag": o["CopyPartResult"]["ETag"]}
-            for i, o in enumerate(out)
-        ]
-        await self._call_s3(
-            "complete_multipart_upload",
-            Bucket=bucket,
-            Key=key,
-            UploadId=mpu["UploadId"],
-            MultipartUpload={"Parts": parts},
-        )
+        except asyncio.CancelledError:
+            # Best effort: clean up the upload, but let the cancellation propagate.
+            try:
+                await self._abort_mpu(bucket, key, mpu["UploadId"])
+            except (Exception, asyncio.CancelledError) as e:
+                logger.debug(
+                    "Failed to abort multipart upload %s: %s", mpu["UploadId"], e
+                )
+            raise
+        except Exception:
+            await self._abort_mpu(bucket, key, mpu["UploadId"])
+            raise
         self.invalidate_cache(path2)
 
     async def _cp_file(self, path1, path2, preserve_etag=None, **kwargs):
