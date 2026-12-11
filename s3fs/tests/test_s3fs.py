@@ -4659,3 +4659,158 @@ def test_rm_multiple_buckets(s3):
 
     assert not any(s3.exists(path) for path in paths)
     assert s3.cat(untouched) == b"keep"
+
+
+@pytest.mark.parametrize("fixed_upload_size", [True, False])
+def test_failed_part_upload_aborts_multipart(s3, monkeypatch, fixed_upload_size):
+    chunk = 5 * 2**20
+    path = f"{test_bucket_name}/failed-part"
+    s3.pipe(path, b"old")
+    s3.fixed_upload_size = fixed_upload_size
+    monkeypatch.setattr(s3fs.core.S3File, "part_max", chunk)
+
+    original = type(s3.s3).upload_part
+    calls = []
+
+    async def upload_part(self, **kwargs):
+        calls.append(kwargs["PartNumber"])
+        if len(calls) == 2:
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "part failed"}},
+                "UploadPart",
+            )
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(type(s3.s3), "upload_part", upload_part)
+
+    f = s3.open(path, "wb", block_size=chunk)
+    with pytest.raises(PermissionError, match="part failed"):
+        f.write(b"A" * chunk + b"B" * chunk + b"C" * chunk)
+    with pytest.raises(OSError):
+        f.close()
+
+    assert s3.cat(path) == b"old"
+    assert not s3.list_multipart_uploads(test_bucket_name)
+
+
+@pytest.mark.parametrize("preserve_etag", [False, True])
+@pytest.mark.parametrize(
+    "copy_kw",
+    [
+        {"CopySourceIfMatch": '"stale"'},
+        {"CopySourceIfNoneMatch": '"other"'},
+        {"CopySourceIfModifiedSince": "Fri, 01 Jan 2100 00:00:00 GMT"},
+        {"CopySourceIfUnmodifiedSince": "Thu, 01 Jan 1970 00:00:00 GMT"},
+        {
+            "SSECustomerAlgorithm": "AES256",
+            "SSECustomerKey": "k" * 32,
+            "CopySourceSSECustomerAlgorithm": "AES256",
+            "CopySourceSSECustomerKey": "k" * 32,
+        },
+    ],
+)
+def test_multipart_copy_forwards_options_to_every_part(
+    s3, monkeypatch, copy_kw, preserve_etag
+):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    src = f"{test_bucket_name}/multipart-src"
+    dst = f"{test_bucket_name}/multipart-dst"
+    with s3.open(src, "wb", block_size=5 * 2**20) as f:
+        f.write(b"x" * 12 * 2**20)
+
+    calls = []
+
+    async def upload_part_copy(self, **kwargs):
+        calls.append(kwargs)
+        raise ClientError(
+            {"Error": {"Code": "PreconditionFailed", "Message": "failed"}},
+            "UploadPartCopy",
+        )
+
+    monkeypatch.setattr(type(s3.s3), "upload_part_copy", upload_part_copy)
+
+    with pytest.raises(OSError):
+        s3.cp_file(src, dst, preserve_etag=preserve_etag, **copy_kw)
+
+    assert calls
+    for call in calls:
+        for key, value in copy_kw.items():
+            assert call[key] == value
+    assert not s3.exists(dst)
+
+
+@pytest.mark.parametrize("fixed_upload_size", [True, False])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+def test_interrupted_part_upload_aborts_multipart(
+    s3, monkeypatch, fixed_upload_size, error
+):
+    chunk = 5 * 2**20
+    path = f"{test_bucket_name}/interrupted-part"
+    s3.pipe(path, b"old")
+    s3.fixed_upload_size = fixed_upload_size
+    monkeypatch.setattr(s3fs.core.S3File, "part_max", chunk)
+
+    original = s3fs.core.S3File._call_s3
+    calls = []
+
+    def call_s3(self, method, *args, **kwargs):
+        if method == "upload_part":
+            calls.append(kwargs["PartNumber"])
+            if len(calls) == 2:
+                raise error()
+        return original(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(s3fs.core.S3File, "_call_s3", call_s3)
+
+    f = s3.open(path, "wb", block_size=chunk)
+    with pytest.raises(error):
+        f.write(b"A" * chunk + b"B" * chunk + b"C" * chunk)
+    with pytest.raises(OSError):
+        f.close()
+
+    assert s3.cat(path) == b"old"
+    assert not s3.list_multipart_uploads(test_bucket_name)
+
+
+def test_failed_append_copy_aborts_multipart(s3, monkeypatch):
+    path = f"{test_bucket_name}/append-copy-fails"
+    old = b"o" * 6 * 2**20
+    s3.pipe(path, old)
+
+    async def upload_part_copy(self, **kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "copy failed"}},
+            "UploadPartCopy",
+        )
+
+    monkeypatch.setattr(type(s3.s3), "upload_part_copy", upload_part_copy)
+
+    f = s3.open(path, "ab")
+    f.write(b"new")
+    with pytest.raises(PermissionError, match="copy failed"):
+        f.close()
+
+    assert s3.cat(path) == old
+    assert not s3.list_multipart_uploads(test_bucket_name)
+
+
+def test_failed_complete_aborts_multipart(s3, monkeypatch):
+    path = f"{test_bucket_name}/complete-fails"
+
+    async def complete_multipart_upload(self, **kwargs):
+        raise ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "complete failed"}},
+            "CompleteMultipartUpload",
+        )
+
+    monkeypatch.setattr(
+        type(s3.s3), "complete_multipart_upload", complete_multipart_upload
+    )
+
+    f = s3.open(path, "wb", block_size=5 * 2**20)
+    f.write(b"x" * 6 * 2**20)
+    with pytest.raises(PermissionError, match="complete failed"):
+        f.close()
+
+    assert not s3.exists(path)
+    assert not s3.list_multipart_uploads(test_bucket_name)
