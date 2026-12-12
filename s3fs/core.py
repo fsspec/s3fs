@@ -2394,15 +2394,23 @@ class S3FileSystem(AsyncFileSystem):
         )
         self.invalidate_cache(path2)
 
-    async def _copy_managed(self, path1, path2, size, block=50 * 2**20, **kwargs):
+    async def _copy_managed(self, path1, path2, size, block=None, **kwargs):
         """Copy file between locations on S3 as multi-part
 
         block: int
             The size of the pieces, must be larger than 5MB and at most 5GB.
             Smaller blocks mean more calls, only useful for testing.
+            By default 50MB, or larger so the copy fits in 10000 parts.
         """
+        block = calculate_chunksize(size, chunksize=block)
         if block < 5 * 2**20 or block > 5 * 2**30:
             raise ValueError("Copy block size must be 5MB<=block<=5GB")
+        parts_needed = math.ceil(size / block)
+        if parts_needed > MAX_UPLOAD_PARTS:
+            raise ValueError(
+                f"Copy block size {block} needs {parts_needed} parts, "
+                f"but at most {MAX_UPLOAD_PARTS} are allowed"
+            )
         bucket, key, version = self.split_path(path2)
         mpu = await self._call_s3(
             "create_multipart_upload", Bucket=bucket, Key=key, **kwargs
