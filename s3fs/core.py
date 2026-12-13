@@ -29,7 +29,12 @@ import aiobotocore
 import botocore
 import aiobotocore.session
 from aiobotocore.config import AioConfig
-from botocore.exceptions import ClientError, HTTPClientError, ParamValidationError
+from botocore.exceptions import (
+    ClientError,
+    HTTPClientError,
+    PaginationError,
+    ParamValidationError,
+)
 from botocore.parsers import ResponseParserError
 
 from s3fs.errors import translate_boto_error
@@ -1007,6 +1012,21 @@ class S3FileSystem(AsyncFileSystem):
             if method == "list_object_versions":
                 kwargs["KeyMarker"] = out.get("NextKeyMarker", "")
                 kwargs["VersionIdMarker"] = out.get("NextVersionIdMarker", "")
+            elif method == "list_multipart_uploads":
+                key_marker = out.get("NextKeyMarker")
+                upload_id_marker = out.get("NextUploadIdMarker")
+                if not key_marker or (key_marker, upload_id_marker) == (
+                    kwargs.get("KeyMarker"),
+                    kwargs.get("UploadIdMarker"),
+                ):
+                    raise PaginationError(
+                        message="Multipart upload listing did not advance"
+                    )
+                kwargs["KeyMarker"] = key_marker
+                if upload_id_marker:
+                    kwargs["UploadIdMarker"] = upload_id_marker
+                else:
+                    kwargs.pop("UploadIdMarker", None)
             else:
                 kwargs["ContinuationToken"] = out["NextContinuationToken"]
 
@@ -2478,8 +2498,10 @@ class S3FileSystem(AsyncFileSystem):
             await self._copy_managed(path1, path2, size, **kwargs)
 
     async def _list_multipart_uploads(self, bucket):
-        out = await self._call_s3("list_multipart_uploads", Bucket=bucket)
-        return out.get("Contents", []) or out.get("Uploads", [])
+        uploads = []
+        async for out in self._list_pages("list_multipart_uploads", Bucket=bucket):
+            uploads.extend(out.get("Contents", []) or out.get("Uploads", []))
+        return uploads
 
     list_multipart_uploads = sync_wrapper(_list_multipart_uploads)
 
@@ -2495,12 +2517,16 @@ class S3FileSystem(AsyncFileSystem):
 
     async def _clear_multipart_uploads(self, bucket):
         """Remove any partial uploads in the bucket"""
-        await asyncio.gather(
-            *[
-                self._abort_mpu(bucket, upload["Key"], upload["UploadId"])
-                for upload in await self._list_multipart_uploads(bucket)
-            ]
-        )
+        # Complete the listing before aborting uploads used as pagination markers.
+        uploads = await self._list_multipart_uploads(bucket)
+        batch_size = 1000
+        for start in range(0, len(uploads), batch_size):
+            await asyncio.gather(
+                *[
+                    self._abort_mpu(bucket, upload["Key"], upload["UploadId"])
+                    for upload in uploads[start : start + batch_size]
+                ]
+            )
 
     clear_multipart_uploads = sync_wrapper(_clear_multipart_uploads)
 
