@@ -479,6 +479,39 @@ def test_checksum(s3):
     s3.checksum(path1, refresh=True)
 
 
+@pytest.mark.parametrize("method", ["pipe_file", "put_file"])
+def test_multipart_upload_sends_sse_c_with_every_part(s3, tmpdir, method):
+    # S3 needs the same customer key for the upload and for each part
+    sse_c = {
+        "SSECustomerAlgorithm": "AES256",
+        "SSECustomerKey": "0" * 32,
+    }
+    data = os.urandom(12 * 2**20)
+    path = test_bucket_name + "/multipart-sse-c"
+    sent = []
+
+    def record(operation):
+        def handler(params, **kwargs):
+            sent.append((operation, {k: params.get(k) for k in sse_c}))
+
+        return handler
+
+    s3.connect()
+    for operation in ["CreateMultipartUpload", "UploadPart"]:
+        s3.s3.meta.events.register_first(
+            f"provide-client-params.s3.{operation}", record(operation)
+        )
+    if method == "pipe_file":
+        s3.pipe_file(path, data, chunksize=5 * 2**20, **sse_c)
+    else:
+        local = str(tmpdir.join("data"))
+        with open(local, "wb") as f:
+            f.write(data)
+        s3.put_file(local, path, chunksize=5 * 2**20, **sse_c)
+
+    assert sent == [("CreateMultipartUpload", sse_c)] + [("UploadPart", sse_c)] * 3
+
+
 def test_multi_checksum(s3):
     # Moto accepts the request to add checksum, and accepts the checksum mode,
     # but doesn't actually return the checksum
