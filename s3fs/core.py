@@ -1418,9 +1418,12 @@ class S3FileSystem(AsyncFileSystem):
             and (max_concurrency or self.max_concurrency) > 1
         ):
             chunksize = chunksize or self.default_block_size
-            if version_id is not None:
-                # Plan ranges against the same version as the GetObject requests.
-                content_length = (await self._info(path, version_id=version_id))["size"]
+            if version_id:
+                # Match GetObject even when version-aware listings are disabled.
+                metadata = await self._call_s3(
+                    "head_object", Bucket=bucket, Key=key, VersionId=version_id
+                )
+                content_length = metadata["ContentLength"]
             else:
                 content_length = await self._size(path)
 
