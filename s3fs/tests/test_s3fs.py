@@ -1297,6 +1297,29 @@ def test_move_directory_recursive_with_placeholders(s3):
     assert s3.isdir(dst + "/empty")
 
 
+def test_move_directory_recursive_requests(s3, monkeypatch):
+    # The listing already names each placeholder, so directories cost no
+    # extra request and each placeholder is copied once.
+    client = get_boto3_client()
+    src = test_bucket_name + "/mvreqsrc"
+    dst = test_bucket_name + "/mvreqdst"
+    client.put_object(Bucket=test_bucket_name, Key="mvreqsrc/empty/", Body=b"")
+    s3.pipe({src + "/x": b"x", src + "/sub/y": b"y"})
+    s3.invalidate_cache()
+    calls = []
+    call_s3 = S3FileSystem._call_s3
+
+    async def counting(self, method, *args, **kwargs):
+        calls.append((method, kwargs.get("Key")))
+        return await call_s3(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", counting)
+    s3.mv(src, dst, recursive=True)
+    assert not [c for c in calls if c[0] == "head_object"]
+    copies = sorted(key for method, key in calls if method == "copy_object")
+    assert copies == ["mvreqdst/empty/", "mvreqdst/sub/y", "mvreqdst/x"]
+
+
 def test_get_put(s3, tmpdir):
     test_file = str(tmpdir.join("test.json"))
 
