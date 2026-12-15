@@ -1289,11 +1289,21 @@ class S3FileSystem(AsyncFileSystem):
                 return files
         return files if detail else sorted([o["name"] for o in files])
 
+    def _cached_listing(self, fullpath, version_id):
+        try:
+            return self._ls_from_cache(fullpath)
+        except FileNotFoundError:
+            # A parent listing only shows current keys. A delete marker can
+            # hide a key whose older versions are still readable.
+            if version_id is not None:
+                return None
+            raise
+
     def _exists_in_cache(self, path, bucket, key, version_id):
         fullpath = "/".join((bucket, key))
 
         try:
-            entries = self._ls_from_cache(fullpath)
+            entries = self._cached_listing(fullpath, version_id)
         except FileNotFoundError:
             return False
 
@@ -1858,7 +1868,7 @@ class S3FileSystem(AsyncFileSystem):
             return {"name": path, "size": 0, "type": "directory"}
         version_id = _coalesce_version_id(path_version_id, version_id)
         if not refresh:
-            out = self._ls_from_cache(fullpath)
+            out = self._cached_listing(fullpath, version_id)
             if out is not None:
                 if self.version_aware and version_id is not None:
                     # If cached info does not match requested version_id,

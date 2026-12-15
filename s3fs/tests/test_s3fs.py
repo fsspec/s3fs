@@ -2603,6 +2603,31 @@ def test_versions(s3, prefix):
     assert s3.info(versioned_file_v2)
 
 
+@pytest.mark.parametrize("operation", ["exists", "info", "open"])
+def test_version_hidden_by_delete_marker_after_listing(s3, operation):
+    s3 = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    path = versioned_bucket_name + "/data"
+    sibling = versioned_bucket_name + "/other"
+    with s3.open(path, "wb") as f:
+        f.write(b"original")
+    version_id = f.version_id
+    versioned = f"{path}?versionId={version_id}"
+    s3.rm_file(path)
+    s3.touch(sibling)
+
+    assert s3.ls(versioned_bucket_name) == [sibling]
+    assert not s3.exists(path)
+    if operation == "exists":
+        assert s3.exists(versioned)
+    elif operation == "info":
+        assert s3.info(versioned)["VersionId"] == version_id
+    else:
+        with s3.open(path, version_id=version_id) as f:
+            assert f.read() == b"original"
+
+
 def test_object_version_info_ignores_prefixed_keys(s3):
     versioned_file = versioned_bucket_name + "/versioned_file"
     s3 = S3FileSystem(
