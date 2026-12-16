@@ -2393,17 +2393,9 @@ class S3FileSystem(AsyncFileSystem):
                 UploadId=mpu["UploadId"],
                 MultipartUpload={"Parts": parts},
             )
-        except asyncio.CancelledError:
-            # Best effort: clean up the upload, but let the cancellation propagate.
-            try:
-                await self._abort_mpu(bucket2, key2, mpu["UploadId"])
-            except (Exception, asyncio.CancelledError) as e:
-                logger.debug(
-                    "Failed to abort multipart upload %s: %s", mpu["UploadId"], e
-                )
-            raise
-        except Exception:
-            await self._abort_mpu(bucket2, key2, mpu["UploadId"])
+        except (Exception, asyncio.CancelledError):
+            # Best effort: clean up the upload, then re-raise the original error.
+            await self._abort_mpu_quietly(bucket2, key2, mpu["UploadId"])
             raise
         self.invalidate_cache(path2)
 
@@ -2448,17 +2440,9 @@ class S3FileSystem(AsyncFileSystem):
                 UploadId=mpu["UploadId"],
                 MultipartUpload={"Parts": parts},
             )
-        except asyncio.CancelledError:
-            # Best effort: clean up the upload, but let the cancellation propagate.
-            try:
-                await self._abort_mpu(bucket, key, mpu["UploadId"])
-            except (Exception, asyncio.CancelledError) as e:
-                logger.debug(
-                    "Failed to abort multipart upload %s: %s", mpu["UploadId"], e
-                )
-            raise
-        except Exception:
-            await self._abort_mpu(bucket, key, mpu["UploadId"])
+        except (Exception, asyncio.CancelledError):
+            # Best effort: clean up the upload, then re-raise the original error.
+            await self._abort_mpu_quietly(bucket, key, mpu["UploadId"])
             raise
         self.invalidate_cache(path2)
 
@@ -2520,6 +2504,13 @@ class S3FileSystem(AsyncFileSystem):
         )
 
     abort_mpu = sync_wrapper(_abort_mpu)
+
+    async def _abort_mpu_quietly(self, bucket, key, upload_id):
+        """Abort a multipart upload, logging instead of raising if that fails"""
+        try:
+            await self._abort_mpu(bucket, key, upload_id)
+        except Exception as e:
+            logger.debug("Failed to abort multipart upload %s: %s", upload_id, e)
 
     async def _clear_multipart_uploads(self, bucket):
         """Remove any partial uploads in the bucket"""

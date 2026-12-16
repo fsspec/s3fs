@@ -1918,6 +1918,36 @@ def test_multipart_copy_aborts_after_caller_cancel(monkeypatch, method, abort_fa
     asyncio.run(copy())
 
 
+@pytest.mark.parametrize("method", ["managed", "preserve_etag"])
+def test_multipart_copy_aborts_keeps_error_when_abort_fails(monkeypatch, method):
+    calls = []
+
+    async def call_s3(method, **kwargs):
+        calls.append(method)
+        if method == "create_multipart_upload":
+            return {"UploadId": "u"}
+        if method == "head_object":
+            return {"ContentLength": 5 * 2**20}
+        if method == "upload_part_copy":
+            raise OSError("copy failed")
+        if method == "abort_multipart_upload":
+            raise RuntimeError("abort failed")
+        raise AssertionError(method)
+
+    fs = S3FileSystem(asynchronous=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+
+    async def copy():
+        if method == "managed":
+            await fs._copy_managed("test/src", "test/dst", 10 * 2**20, block=5 * 2**20)
+        else:
+            await fs._copy_etag_preserved("test/src", "test/dst", 10 * 2**20, 2)
+
+    with pytest.raises(OSError, match="copy failed"):
+        asyncio.run(copy())
+    assert calls[-1] == "abort_multipart_upload"
+
+
 @pytest.mark.parametrize("size", [2**10, 10 * 2**20])
 def test_put_file_with_callback(s3, tmpdir, size):
     test_file = str(tmpdir.join("test.json"))
