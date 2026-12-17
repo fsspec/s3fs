@@ -45,6 +45,7 @@ except ImportError:
 
 
 logger = logging.getLogger("s3fs")
+_background_tasks: set[asyncio.Task] = set()
 
 
 def setup_logging(level=None):
@@ -753,16 +754,25 @@ class S3FileSystem(AsyncFileSystem):
     def close_session(loop, s3):
         if loop is not None and loop.is_running():
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(s3.__aexit__(None, None, None))
-                return
+                running_loop = asyncio.get_running_loop()
             except RuntimeError:
-                pass
-            try:
-                sync(loop, s3.__aexit__, None, None, None, timeout=0.1)
-                return
-            except FSTimeoutError:
-                pass
+                running_loop = None
+            if running_loop is loop:
+                coro = s3.__aexit__(None, None, None)
+                try:
+                    task = running_loop.create_task(coro)
+                except RuntimeError:
+                    coro.close()
+                else:
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+                    return
+            else:
+                try:
+                    sync(loop, s3.__aexit__, None, None, None, timeout=0.1)
+                    return
+                except (FSTimeoutError, RuntimeError):
+                    pass
         try:
             # close the actual socket
             http_session = s3._client._endpoint.http_session
