@@ -1307,6 +1307,44 @@ def test_copy_managed(s3):
         sync(s3.loop, s3._copy_managed, fn, fn + "3", size=len(data), block=6 * 2**30)
 
 
+def test_copy_managed_part_limit(monkeypatch):
+    size = 50 * 2**20 * MAX_UPLOAD_PARTS + 1
+    calls = []
+    ranges = []
+
+    async def call_s3(method, *args, **kwargs):
+        calls.append(method)
+        if method == "head_object":
+            return {"ContentLength": size, "ETag": '"abc"'}
+        if method == "upload_part_copy":
+            if kwargs["PartNumber"] > MAX_UPLOAD_PARTS:
+                raise AssertionError("part number over the S3 limit")
+            ranges.append(kwargs["CopySourceRange"])
+            return {"CopyPartResult": {"ETag": "e"}}
+        return {"UploadId": "u"}
+
+    fs = S3FileSystem(anon=True, skip_instance_cache=True)
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    src, dst = test_bucket_name + "/big", test_bucket_name + "/big2"
+
+    # an explicit block that needs too many parts fails before any upload
+    with pytest.raises(ValueError):
+        fs.cp_file(src, dst, block=5 * 2**20)
+    assert "create_multipart_upload" not in calls
+    assert "upload_part_copy" not in calls
+
+    # the default block grows to fit in the part limit
+    fs.cp_file(src, dst)
+    assert len(ranges) == MAX_UPLOAD_PARTS
+    assert ranges[0].startswith("bytes=0-")
+    assert ranges[-1].endswith(f"-{size - 1}")
+    previous_last = -1
+    for r in ranges:
+        first, last = map(int, r[len("bytes=") :].split("-"))
+        assert first == previous_last + 1
+        previous_last = last
+
+
 @pytest.mark.parametrize("recursive", [True, False])
 def test_move(s3, recursive):
     fn = test_bucket_name + "/test/accounts.1.json"
