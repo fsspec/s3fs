@@ -1960,6 +1960,29 @@ def test_cat_ranges_with_zero_byte_object(s3):
     assert s3.cat_ranges([full, empty], 0, 4, on_error="raise") == [b"abcd", b""]
 
 
+@pytest.mark.parametrize("latest", [b"short", b"much longer than the original"])
+@pytest.mark.parametrize("version_aware", [True, False])
+def test_cat_file_parallel_version(s3, latest, version_aware):
+    client = get_boto3_client()
+    key = "parallel-version"
+    data = b"0123456789"
+    version = client.put_object(Bucket=versioned_bucket_name, Key=key, Body=data)[
+        "VersionId"
+    ]
+    client.put_object(Bucket=versioned_bucket_name, Key=key, Body=latest)
+    fs = S3FileSystem(
+        version_aware=version_aware, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+
+    result = fs.cat_file(
+        f"{versioned_bucket_name}/{key}",
+        version_id=version,
+        max_concurrency=2,
+        chunksize=3,
+    )
+    assert result == data
+
+
 @pytest.mark.parametrize("factor", [1, 5, 6])
 def test_cat_file_parallel(s3, factor):
     chunksize = 5 * 2**20

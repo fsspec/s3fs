@@ -15,6 +15,7 @@ Unreleased
 - Use the part sizes of the requested source version in ETag-preserving copies.
 - Keep the source object's content headers and user metadata when ``cp_file`` copies it in parts (objects over 150 MiB, or ``preserve_etag=True``).
 
+- Use the requested object version's size for parallel ``cat_file`` reads.
 - Return empty ``cat_file`` slices without issuing an S3 range request (#1064).
 - Resolve negative ``cat_file`` offsets against the size of the version being read, so crossed slices return no data instead of the whole object.
 - Return empty ``cat_file`` slices for ranges at or past the end of an object, and for ranged reads of zero-byte objects, instead of raising ``InvalidRange``.
