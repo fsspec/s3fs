@@ -1316,6 +1316,68 @@ def test_move(s3, recursive):
     assert not s3.exists(fn)
 
 
+def test_move_directory_recursive(s3):
+    # S3 directories are key prefixes with no object behind them, so a
+    # recursive mv must not try to copy the directory entries themselves.
+    src = test_bucket_name + "/mvsrc"
+    dst = test_bucket_name + "/mvdst"
+    s3.pipe({src + "/x": b"x", src + "/sub/y": b"y"})
+    s3.mv(src, dst, recursive=True)
+    assert s3.cat(dst + "/x") == b"x"
+    assert s3.cat(dst + "/sub/y") == b"y"
+    assert not s3.exists(src)
+
+
+def test_move_directory_recursive_with_placeholders(s3):
+    # Placeholder objects ("dir/") mark directories, and are all that keeps an
+    # empty one; a recursive mv must carry them over, not just delete them.
+    client = get_boto3_client()
+    src = test_bucket_name + "/mvphsrc"
+    dst = test_bucket_name + "/mvphdst"
+    for key in ("mvphsrc/", "mvphsrc/empty/"):
+        client.put_object(Bucket=test_bucket_name, Key=key, Body=b"")
+    s3.pipe({src + "/x": b"x", src + "/sub/y": b"y"})
+    s3.invalidate_cache()
+    s3.mv(src, dst, recursive=True)
+    s3.invalidate_cache()
+    keys = sorted(
+        o["Key"]
+        for o in client.list_objects_v2(Bucket=test_bucket_name, Prefix="mvph")[
+            "Contents"
+        ]
+    )
+    assert keys == [
+        "mvphdst/",
+        "mvphdst/empty/",
+        "mvphdst/sub/y",
+        "mvphdst/x",
+    ]
+    assert s3.isdir(dst + "/empty")
+
+
+def test_move_directory_recursive_requests(s3, monkeypatch):
+    # The listing already names each placeholder, so directories cost no
+    # extra request and each placeholder is copied once.
+    client = get_boto3_client()
+    src = test_bucket_name + "/mvreqsrc"
+    dst = test_bucket_name + "/mvreqdst"
+    client.put_object(Bucket=test_bucket_name, Key="mvreqsrc/empty/", Body=b"")
+    s3.pipe({src + "/x": b"x", src + "/sub/y": b"y"})
+    s3.invalidate_cache()
+    calls = []
+    call_s3 = S3FileSystem._call_s3
+
+    async def counting(self, method, *args, **kwargs):
+        calls.append((method, kwargs.get("Key")))
+        return await call_s3(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(S3FileSystem, "_call_s3", counting)
+    s3.mv(src, dst, recursive=True)
+    assert not [c for c in calls if c[0] == "head_object"]
+    copies = sorted(key for method, key in calls if method == "copy_object")
+    assert copies == ["mvreqdst/empty/", "mvreqdst/sub/y", "mvreqdst/x"]
+
+
 def test_get_put(s3, tmpdir):
     test_file = str(tmpdir.join("test.json"))
 

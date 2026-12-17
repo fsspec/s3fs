@@ -2447,12 +2447,33 @@ class S3FileSystem(AsyncFileSystem):
             reproduce the same multipart upload while copying and preserve
             the generated etag.
         """
+        # A recursive copy names each placeholder object as "dir/", next to
+        # "dir" itself; _strip_protocol drops that slash, so note it first.
+        names_placeholder = path1.endswith("/")
         path1 = self._strip_protocol(path1)
         if self.split_path(path2)[2]:
             raise ValueError("Cannot copy to a versioned file!")
         bucket, key, vers = self.split_path(path1)
 
         info = await self._info(path1, bucket, key, version_id=vers)
+        if info["type"] == "directory":
+            # A prefix has no object to copy. A recursive copy lists the
+            # directories too, and mv() passes on_error="raise", so copying
+            # one must not raise FileNotFoundError. A placeholder object
+            # ("dir/") is copied, though: it is what keeps an empty
+            # directory, and mv() deletes the source's after the copy. The
+            # listing already gave its path, so a directory without one
+            # costs no request here.
+            if names_placeholder and key:
+                src = f"{bucket}/{key.rstrip('/')}/"
+                if vers:
+                    src += f"?versionId={vers}"
+                path2 = self._strip_protocol(path2).rstrip("/") + "/"
+                try:
+                    await self._copy_basic(src, path2, **kwargs)
+                except FileNotFoundError:
+                    pass
+            return
         size = info["size"]
 
         _, _, parts_suffix = info.get("ETag", "").strip('"').partition("-")
