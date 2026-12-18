@@ -16,7 +16,7 @@ import pytest
 import moto
 from moto.moto_server.threaded_moto_server import ThreadedMotoServer
 from itertools import chain
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 import fsspec.core
 from dateutil.tz import tzutc
 
@@ -24,7 +24,7 @@ import botocore
 import s3fs.core
 from s3fs.core import MAX_UPLOAD_PARTS, S3FileSystem, calculate_chunksize
 from s3fs.utils import ignoring, SSEParams, FileExpired
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import ClientError, NoCredentialsError, PaginationError
 from fsspec.asyn import sync
 from fsspec.callbacks import Callback
 from packaging import version
@@ -3863,9 +3863,89 @@ def test_exists_isdir(s3):
     assert not s3.isdir(bad_path)
 
 
+@pytest.mark.parametrize("upload_id_marker", ["upload-1", None])
+def test_list_multipart_uploads_follows_markers(monkeypatch, upload_id_marker):
+    s3 = S3FileSystem(anon=True, skip_instance_cache=True)
+    first = {"Key": "same-key", "UploadId": "upload-1"}
+    second = {
+        "Key": "same-key" if upload_id_marker else "next-key",
+        "UploadId": "upload-2",
+    }
+    page = {"IsTruncated": True, "NextKeyMarker": "same-key", "Uploads": [first]}
+    expected_markers = {"KeyMarker": "same-key"}
+    if upload_id_marker:
+        page["NextUploadIdMarker"] = upload_id_marker
+        expected_markers["UploadIdMarker"] = upload_id_marker
+    call_s3 = AsyncMock(side_effect=[page, {"IsTruncated": False, "Uploads": [second]}])
+    monkeypatch.setattr(s3, "_call_s3", call_s3)
+
+    assert s3.list_multipart_uploads(test_bucket_name) == [first, second]
+    assert call_s3.await_args_list == [
+        call("list_multipart_uploads", Bucket=test_bucket_name),
+        call("list_multipart_uploads", Bucket=test_bucket_name, **expected_markers),
+    ]
+
+
+def test_multipart_upload_listing_rejects_repeated_markers(monkeypatch):
+    s3 = S3FileSystem(anon=True, skip_instance_cache=True)
+    page = {
+        "IsTruncated": True,
+        "NextKeyMarker": "key",
+        "NextUploadIdMarker": "upload-1",
+    }
+    call_s3 = AsyncMock(side_effect=[page, page])
+    monkeypatch.setattr(s3, "_call_s3", call_s3)
+
+    with pytest.raises(
+        PaginationError, match="Multipart upload listing did not advance"
+    ):
+        s3.list_multipart_uploads(test_bucket_name)
+
+    assert call_s3.await_count == 2
+
+
+def test_clear_multipart_uploads_drains_every_page(monkeypatch):
+    s3 = S3FileSystem(anon=True, skip_instance_cache=True)
+    first = {"Key": "same-key", "UploadId": "upload-1"}
+    second = {"Key": "same-key", "UploadId": "upload-2"}
+    call_s3 = AsyncMock(
+        side_effect=[
+            {
+                "IsTruncated": True,
+                "NextKeyMarker": first["Key"],
+                "NextUploadIdMarker": first["UploadId"],
+                "Uploads": [first],
+            },
+            {"Uploads": [second]},
+            {},
+            {},
+        ]
+    )
+    monkeypatch.setattr(s3, "_call_s3", call_s3)
+
+    s3.clear_multipart_uploads(test_bucket_name)
+
+    assert call_s3.await_args_list[:2] == [
+        call("list_multipart_uploads", Bucket=test_bucket_name),
+        call(
+            "list_multipart_uploads",
+            Bucket=test_bucket_name,
+            KeyMarker=first["Key"],
+            UploadIdMarker=first["UploadId"],
+        ),
+    ]
+    call_s3.assert_has_awaits(
+        [
+            call("abort_multipart_upload", Bucket=test_bucket_name, **first),
+            call("abort_multipart_upload", Bucket=test_bucket_name, **second),
+        ],
+        any_order=True,
+    )
+
+
 def test_list_del_multipart(s3):
     path = test_bucket_name + "/afile"
-    f = s3.open(path, "wb")
+    f = s3.open(path, "wb", block_size=5 * 2**20)
     f.write(b"0" * 6 * 2**20)
 
     out = s3.list_multipart_uploads(test_bucket_name)
