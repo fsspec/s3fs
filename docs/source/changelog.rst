@@ -8,6 +8,7 @@ Unreleased
 - Preserve per-call request options when recursively changing object ACLs.
 - Honor object version selectors in async streamed reads.
 
+- Include the buffered tail when committing an open file, including at transaction exit (#1120).
 - Preserve exclusive-create conditions and file options when committing empty files.
 - Forward per-call S3 request options through single-object and batched deletes.
 - Delete the requested object version in ``rm_file`` when the path includes one.

@@ -2984,6 +2984,9 @@ class S3File(AbstractBufferedFile):
 
     def commit(self):
         logger.debug("Commit %s" % self)
+        # A transaction can commit an open file with a final part still buffered.
+        if not self.autocommit and not self.closed:
+            self.close()
         match = {"IfNoneMatch": "*"} if "x" in self.mode else {}
         if self.tell() == 0:
             if self.buffer is not None:

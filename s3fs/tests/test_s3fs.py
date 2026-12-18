@@ -2859,6 +2859,28 @@ def test_autocommit(s3):
         fo.commit()
 
 
+@pytest.mark.parametrize("transaction", [False, True])
+def test_commit_open_file_uploads_buffered_tail(s3, transaction):
+    path = test_bucket_name + "/buffered-tail"
+    block = b"a" * (5 * 2**20)
+    tail = b"last bytes"
+
+    if transaction:
+        with s3.transaction:
+            f = s3.open(path, "wb", block_size=len(block))
+            f.write(block)
+            f.write(tail)
+    else:
+        f = s3.open(path, "wb", autocommit=False, block_size=len(block))
+        f.write(block)
+        f.write(tail)
+        f.commit()
+
+    assert s3.size(path) == len(block) + len(tail)
+    assert s3.cat_file(path, start=len(block)) == tail
+    assert f.closed
+
+
 def test_autocommit_mpu(s3):
     """When not autocommitting we always want to use multipart uploads"""
     path = test_bucket_name + "/auto_commit_with_mpu"
