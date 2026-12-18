@@ -2036,7 +2036,6 @@ class S3FileSystem(AsyncFileSystem):
         bucket, key, _ = self.split_path(path)
         # Prefix also matches sibling keys such as "key.bak", so filter to the key
         exact = key and not key.endswith("/")
-        kwargs = {}
         out = {"IsTruncated": True}
         versions = []
         while out["IsTruncated"]:
