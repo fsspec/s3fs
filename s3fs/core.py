@@ -275,6 +275,15 @@ def version_id_kw(version_id):
         return {}
 
 
+def _sse_c_kwargs(kwargs):
+    """The SSE-C options in kwargs, which S3 needs again for every uploaded part"""
+    return {
+        k: kwargs[k]
+        for k in ("SSECustomerAlgorithm", "SSECustomerKey", "SSECustomerKeyMD5")
+        if k in kwargs
+    }
+
+
 def _coalesce_version_id(*args):
     """Helper to coalesce a list of version_ids down to one"""
     version_ids = set(args)
@@ -1534,6 +1543,7 @@ class S3FileSystem(AsyncFileSystem):
                                 UploadId=mpu["UploadId"],
                                 Body=data[ranges[i] : ranges[i] + chunksize],
                                 Key=key,
+                                **_sse_c_kwargs(kwargs),
                             )
                             for i in range(start, stop)
                         ]
@@ -1619,6 +1629,7 @@ class S3FileSystem(AsyncFileSystem):
                         chunksize,
                         callback=callback,
                         max_concurrency=max_concurrency,
+                        **_sse_c_kwargs(kwargs),
                     )
                     parts = [
                         {"PartNumber": i + 1, "ETag": o["ETag"]}
@@ -1660,6 +1671,7 @@ class S3FileSystem(AsyncFileSystem):
         chunksize,
         callback=_DEFAULT_CALLBACK,
         max_concurrency=None,
+        **kwargs,
     ):
         max_concurrency = max_concurrency or self.max_concurrency
         if max_concurrency < 1:
@@ -1673,6 +1685,7 @@ class S3FileSystem(AsyncFileSystem):
                 UploadId=mpu["UploadId"],
                 Body=chunk,
                 Key=key,
+                **kwargs,
             )
             callback.relative_update(len(chunk))
             return result
