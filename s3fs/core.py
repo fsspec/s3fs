@@ -1148,7 +1148,9 @@ class S3FileSystem(AsyncFileSystem):
                     # name is not already present
                     thisdircache[par].insert(ind, d)
 
-        if not prefix:
+        # Like _lsdir, don't cache version listings: their names carry a version ID,
+        # so looking up the plain path would miss
+        if not prefix and not kwargs.get("versions"):
             for k, v in thisdircache.items():
                 if k not in self.dircache and len(k) >= len(path):
                     self.dircache[k] = sorted(v, key=lambda x: x["name"])

@@ -2690,6 +2690,25 @@ def test_versioned_file_fullpath(s3):
     }
 
 
+def test_find_versions_not_cached(s3):
+    """A version listing must not replace the names that other calls look up."""
+    s3 = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    parent = versioned_bucket_name + "/find_versions"
+    path = parent + "/file"
+    s3.pipe_file(path, b"1")
+    s3.pipe_file(path, b"22")
+
+    found = s3.find(parent, versions=True)
+    assert len(found) == 2
+    assert all(name.startswith(path + "?versionId=") for name in found)
+
+    assert s3.exists(path)
+    assert s3.info(path)["size"] == 2
+    assert s3.ls(parent) == [path]
+
+
 def test_versions_unaware(s3):
     versioned_file = versioned_bucket_name + "/versioned_file3"
     s3 = S3FileSystem(
