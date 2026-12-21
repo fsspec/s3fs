@@ -9,6 +9,7 @@ import os
 import socket
 import weakref
 import re
+from urllib.parse import quote_plus
 
 from urllib3.exceptions import IncompleteRead
 
@@ -156,6 +157,17 @@ _COPY_KWARGS = [
     "Expires",
     "Metadata",
 ]
+
+
+def _tagging_query(tag_set):
+    """URL-encoded ``Tagging`` value for create_multipart_upload.
+
+    ``tag_set`` is a boto3-style list of ``{"Key": ..., "Value": ...}`` dicts.
+    Returns an empty string when there are no tags.
+    """
+    return "&".join(
+        f"{quote_plus(tag['Key'])}={quote_plus(tag['Value'])}" for tag in tag_set
+    )
 
 key_acls = {
     "private",
@@ -2464,6 +2476,13 @@ class S3FileSystem(AsyncFileSystem):
                 "head_object", Bucket=bucket, Key=key, **version_id_kw(vers)
             )
             kwargs = {**{k: head[k] for k in _COPY_KWARGS if k in head}, **kwargs}
+        if multipart and "Tagging" not in kwargs:
+            # unlike copy_object, a multipart copy does not keep the source's tags
+            tagging = await self._call_s3(
+                "get_object_tagging", Bucket=bucket, Key=key, **version_id_kw(vers)
+            )
+            if tagging.get("TagSet"):
+                kwargs["Tagging"] = _tagging_query(tagging["TagSet"])
         if etag_copy:
             await self._copy_etag_preserved(
                 path1, path2, size, total_parts=int(parts_suffix), **kwargs
@@ -2845,11 +2864,17 @@ class S3File(AbstractBufferedFile):
         )
         if self.acl:
             kw["ACL"] = self.acl
+        if self.append_block:
+            # preserve the existing object's tags on the new multipart upload
+            tags = self.fs.get_tags(self.path)
+            if tags:
+                kw["Tagging"] = _tagging_query(
+                    [{"Key": k, "Value": v} for k, v in tags.items()]
+                )
         self.mpu = self._call_s3("create_multipart_upload", **kw)
 
         if self.append_block:
-            # use existing data in key when appending,
-            # and block is big enough
+            # use existing data in key when appending, and block is big enough
             out = self._call_s3(
                 "upload_part_copy",
                 self.s3_additional_kwargs,

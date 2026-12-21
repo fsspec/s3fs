@@ -4678,3 +4678,32 @@ def test_rm_multiple_buckets(s3):
 
     assert not any(s3.exists(path) for path in paths)
     assert s3.cat(untouched) == b"keep"
+
+
+def test_cp_file_multipart_preserves_tags(s3, monkeypatch):
+    """Multipart copies must keep the source object's tags (#1118)."""
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/tags-src"
+    target = test_bucket_name + "/tags-dst"
+    s3.pipe_file(source, b"a" * (10 * 2**20), chunksize=5 * 2**20)
+    tags = {"env": "test", "team": "s3fs"}
+    s3.put_tags(source, tags)
+
+    s3.cp_file(source, target)
+
+    assert s3.get_tags(target) == tags
+
+
+def test_mv_multipart_preserves_tags(s3, monkeypatch):
+    """mv goes through cp_file, so multipart moves must keep tags too (#1118)."""
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/tags-mv-src"
+    target = test_bucket_name + "/tags-mv-dst"
+    s3.pipe_file(source, b"b" * (10 * 2**20), chunksize=5 * 2**20)
+    tags = {"env": "test", "owner": "s3fs"}
+    s3.put_tags(source, tags)
+
+    s3.mv(source, target)
+
+    assert not s3.exists(source)
+    assert s3.get_tags(target) == tags
