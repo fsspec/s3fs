@@ -4678,3 +4678,29 @@ def test_rm_multiple_buckets(s3):
 
     assert not any(s3.exists(path) for path in paths)
     assert s3.cat(untouched) == b"keep"
+
+
+@pytest.mark.parametrize("fail_on", ["upload_part_copy", "complete_multipart_upload"])
+def test_cp_file_aborts_multipart_upload_on_failure(s3, monkeypatch, fail_on):
+    """A failed multipart copy must not leave the upload behind (#1121)."""
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/multipart-fail-src"
+    target = test_bucket_name + "/multipart-fail-dst"
+    s3.pipe_file(source, b"a" * (10 * 2**20), chunksize=5 * 2**20)
+
+    orig = s3._call_s3
+
+    async def call(method, *a, **k):
+        if method == fail_on:
+            raise OSError("injected failure")
+        return await orig(method, *a, **k)
+
+    s3._call_s3 = call
+    try:
+        with pytest.raises(OSError, match="injected failure"):
+            s3.cp_file(source, target)
+    finally:
+        s3._call_s3 = orig
+
+    assert not s3.list_multipart_uploads(test_bucket_name)
+    s3.rm(source)
