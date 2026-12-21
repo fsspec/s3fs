@@ -3489,6 +3489,52 @@ def test_raise_exception_when_file_has_changed_during_reading(s3, local_check):
             f.read()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"Code": "PreconditionFailed", "Message": None},
+        {"Code": "PreconditionFailed", "Message": ""},
+        {"Code": "PreconditionFailed", "Message": "Precondition not met"},
+        {"Code": "412", "Message": "Precondition Failed"},
+    ],
+)
+def test_file_expired_without_aws_message(s3, monkeypatch, error):
+    # S3-compatible stores do not always send AWS's "pre-conditions" message
+    path = f"{test_bucket_name}/expired"
+    s3.pipe(path, b"data")
+    client_error = ClientError(
+        {"Error": error, "ResponseMetadata": {"HTTPStatusCode": 412}}, "GetObject"
+    )
+
+    async def get_object(*args, **kwargs):
+        raise client_error
+
+    with s3.open(path, "rb") as f:
+        monkeypatch.setattr(type(s3.s3), "get_object", get_object)
+        with pytest.raises(FileExpired) as exc:
+            f.read()
+    assert exc.value.__cause__.__cause__ is client_error
+
+
+def test_read_error_without_message_is_not_expired(s3, monkeypatch):
+    path = f"{test_bucket_name}/invalid-range"
+    s3.pipe(path, b"data")
+    client_error = ClientError(
+        {"Error": {"Code": "InvalidRange", "Message": None}}, "GetObject"
+    )
+
+    async def get_object(*args, **kwargs):
+        raise client_error
+
+    with s3.open(path, "rb") as f:
+        monkeypatch.setattr(type(s3.s3), "get_object", get_object)
+        with pytest.raises(OSError) as exc:
+            f.read()
+    assert not isinstance(exc.value, FileExpired)
+    assert exc.value.errno == errno.EINVAL
+    assert exc.value.strerror == str(client_error)
+
+
 def test_s3fs_etag_preserving_multipart_copy(monkeypatch, s3):
     # Set this to a lower value so that we can actually
     # test this without creating giant objects in memory
