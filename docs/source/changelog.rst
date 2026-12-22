@@ -4,6 +4,8 @@ Changelog
 Unreleased
 ----------
 
+- Abort the multipart upload when a part upload, append copy or completion fails during a write, instead of leaving it open and letting a retry duplicate data.
+- Send copy conditions and SSE-C keys with every ``upload_part_copy`` of a multipart copy.
 - Accept ``s3://`` URLs and trailing slashes for the bucket in ``rmdir``, and ``s3://`` URLs for the source files in ``merge``.
 - Preserve per-call request options when recursively changing object ACLs.
 - Honor object version selectors in async streamed reads.
