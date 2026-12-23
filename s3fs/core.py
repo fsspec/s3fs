@@ -2453,6 +2453,9 @@ class S3FileSystem(AsyncFileSystem):
         bucket, key, vers = self.split_path(path1)
 
         info = await self._info(path1, bucket, key, version_id=vers)
+        if preserve_etag or info["size"] > MANAGED_COPY_THRESHOLD:
+            # part ranges need the current size and ETag, not a cached listing's
+            info = await self._info(path1, bucket, key, refresh=True, version_id=vers)
         size = info["size"]
 
         _, _, parts_suffix = info.get("ETag", "").strip('"').partition("-")
@@ -3023,17 +3026,10 @@ class S3File(AbstractBufferedFile):
 
         if self.fs.version_aware:
             self.version_id = write_result.get("VersionId")
-        # complex cache invalidation, since file's appearance can cause several
+        # a new or replaced object can change the listings of several
         # directories
         self.buffer = None
-        parts = self.path.split("/")
-        path = parts[0]
-        for p in parts[1:]:
-            if path in self.fs.dircache and not [
-                True for f in self.fs.dircache[path] if f["name"] == path + "/" + p
-            ]:
-                self.fs.invalidate_cache(path)
-            path = path + "/" + p
+        self.fs.invalidate_cache(self.path)
 
     def discard(self):
         self._abort_mpu()

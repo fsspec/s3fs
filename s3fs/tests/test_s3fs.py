@@ -3744,6 +3744,66 @@ def test_copy_file_without_etag(s3, monkeypatch):
     assert s3.info(test_bucket_name + "/copy_tests/file2")["ETag"] is not None
 
 
+@pytest.mark.parametrize("directive", ["COPY", "REPLACE"])
+def test_multipart_move_of_source_changed_elsewhere(s3, monkeypatch, directive):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = f"{test_bucket_name}/stale-source"
+    target = f"{test_bucket_name}/stale-target"
+    s3.pipe_file(source, b"a" * (6 * 2**20))
+    s3.ls(test_bucket_name)
+    data = b"b" * (8 * 2**20)
+    get_boto3_client().put_object(
+        Bucket=test_bucket_name, Key="stale-source", Body=data
+    )
+
+    s3.mv(source, target, MetadataDirective=directive)
+
+    assert s3.cat_file(target) == data
+
+
+def test_etag_preserving_copy_of_source_changed_elsewhere(s3):
+    source = f"{test_bucket_name}/stale-source"
+    target = f"{test_bucket_name}/stale-target"
+    s3.pipe_file(source, b"a" * (10 * 2**20), chunksize=5 * 2**20)
+    s3.ls(test_bucket_name)
+    other = S3FileSystem(
+        client_kwargs={"endpoint_url": endpoint_uri}, skip_instance_cache=True
+    )
+    data = b"b" * (15 * 2**20)
+    other.pipe_file(source, data, chunksize=5 * 2**20)
+
+    s3.cp_file(source, target, preserve_etag=True)
+
+    assert s3.cat_file(target) == data
+    assert other.info(target)["ETag"] == other.info(source)["ETag"]
+
+
+@pytest.mark.parametrize("use_transaction", [True, False])
+def test_deferred_overwrite_invalidates_listing_cache(s3, use_transaction):
+    fs = S3FileSystem(
+        client_kwargs={"endpoint_url": endpoint_uri},
+        default_block_size=5 * 2**20,
+        skip_instance_cache=True,
+    )
+    path = f"{test_bucket_name}/deferred/key"
+    fs.pipe_file(path, b"a" * (6 * 2**20))
+    data = b"b" * (8 * 2**20)
+
+    if use_transaction:
+        with fs.transaction:
+            with fs.open(path, "wb") as f:
+                f.write(data)
+            fs.ls(f"{test_bucket_name}/deferred")
+    else:
+        with fs.open(path, "wb", autocommit=False) as f:
+            f.write(data)
+        fs.ls(f"{test_bucket_name}/deferred")
+        f.commit()
+
+    assert fs.info(path)["size"] == len(data)
+    assert fs.cat_file(path) == data
+
+
 def test_find_with_prefix(s3):
     for cursor in range(100):
         s3.touch(test_bucket_name + f"/prefixes/test_{cursor}")
