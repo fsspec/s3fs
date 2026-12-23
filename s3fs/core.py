@@ -2781,37 +2781,13 @@ class S3File(AbstractBufferedFile):
         # when not using autocommit we want to have transactional state to manage
         self.append_block = False
 
-        if "a" in mode and s3.exists(path):
-            # See:
-            # put: https://boto3.amazonaws.com/v1/documentation/api/latest
-            # /reference/services/s3.html#S3.Client.put_object
-            #
-            # head: https://boto3.amazonaws.com/v1/documentation/api/latest
-            # /reference/services/s3.html#S3.Client.head_object
-            head = self._call_s3(
-                "head_object",
-                self.kwargs,
-                Bucket=bucket,
-                Key=key,
-                **version_id_kw(version_id),
-            )
-
-            head = {
-                key: value
-                for key, value in head.items()
-                if key in _PRESERVE_KWARGS and key not in self.s3_additional_kwargs
-            }
-
-            loc = head.pop("ContentLength")
-            if loc < 5 * 2**20:
-                # existing file too small for multi-upload: download
-                self.write(self.fs.cat(self.path))
-            else:
-                self.append_block = True
-            self.loc = loc
-
-            # Reflect head
-            self.s3_additional_kwargs.update(head)
+        if "a" in mode:
+            try:
+                self._load_append_target(version_id)
+            except BaseException:
+                # otherwise garbage collection commits this half-built file
+                self.closed = True
+                raise
 
         if (
             "r" in mode
@@ -2823,6 +2799,52 @@ class S3File(AbstractBufferedFile):
                 **self._request_payer_kw,
                 "IfMatch": self.details["ETag"],
             }
+
+    def _load_append_target(self, version_id):
+        # See:
+        # put: https://boto3.amazonaws.com/v1/documentation/api/latest
+        # /reference/services/s3.html#S3.Client.put_object
+        #
+        # head: https://boto3.amazonaws.com/v1/documentation/api/latest
+        # /reference/services/s3.html#S3.Client.head_object
+        try:
+            # not exists(), which trusts the listing cache and matches prefixes
+            head = self._call_s3(
+                "head_object",
+                self.kwargs,
+                Bucket=self.bucket,
+                Key=self.key,
+                **version_id_kw(version_id),
+            )
+        except FileNotFoundError:
+            return
+
+        head = {
+            key: value
+            for key, value in head.items()
+            if key in _PRESERVE_KWARGS and key not in self.s3_additional_kwargs
+        }
+
+        loc = head.pop("ContentLength")
+        if loc < 5 * 2**20:
+            # existing file too small for multi-upload: download
+            self.write(
+                _fetch_range(
+                    self.fs,
+                    self.bucket,
+                    self.key,
+                    version_id,
+                    0,
+                    loc,
+                    req_kw={**self.s3_additional_kwargs, **self._request_payer_kw},
+                )
+            )
+        else:
+            self.append_block = True
+        self.loc = loc
+
+        # Reflect head
+        self.s3_additional_kwargs.update(head)
 
     def _call_s3(self, method, *kwarglist, **kwargs):
         return self.fs.call_s3(
@@ -3036,6 +3058,7 @@ class S3File(AbstractBufferedFile):
             path = path + "/" + p
 
     def discard(self):
+        self.closed = True  # close() must not restart the upload
         self._abort_mpu()
         self.buffer = None  # file becomes unusable
 

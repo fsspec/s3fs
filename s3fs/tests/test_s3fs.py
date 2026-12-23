@@ -2421,6 +2421,99 @@ def test_append(s3):
         assert filehead == head
 
 
+def test_append_sees_object_missing_from_listing_cache(s3):
+    path = f"{test_bucket_name}/append-cache/log"
+    s3.pipe_file(f"{test_bucket_name}/append-cache/other", b"x")
+    s3.ls(f"{test_bucket_name}/append-cache")
+    get_boto3_client().put_object(
+        Bucket=test_bucket_name, Key="append-cache/log", Body=b"first\n"
+    )
+
+    with s3.open(path, "ab") as f:
+        f.write(b"second\n")
+
+    assert s3.cat_file(path) == b"first\nsecond\n"
+
+
+def test_append_new_key_that_is_also_a_prefix(s3):
+    path = f"{test_bucket_name}/append-prefix"
+    s3.pipe_file(f"{path}/child", b"child")
+
+    with s3.open(path, "ab") as f:
+        f.write(b"new")
+
+    assert s3.cat_file(path) == b"new"
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_append_small_object_with_glob_characters(s3, sibling):
+    path = f"{test_bucket_name}/append-glob/data[1].csv"
+    s3.pipe_file(path, b"old,")
+    if sibling:
+        s3.pipe_file(f"{test_bucket_name}/append-glob/data1.csv", b"sibling")
+
+    with s3.open(path, "ab") as f:
+        f.write(b"new")
+
+    assert s3.cat_file(path) == b"old,new"
+
+
+def test_failed_append_open_keeps_object(s3, monkeypatch):
+    path = f"{test_bucket_name}/append-failed"
+    s3.pipe_file(path, b"old")
+    call_s3 = s3._call_s3
+
+    async def fail_download(method, *args, **kwargs):
+        if method == "get_object":
+            raise PermissionError("denied")
+        return await call_s3(method, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(s3, "_call_s3", fail_download)
+        try:
+            s3.open(path, "ab")
+        except PermissionError:
+            pass
+        else:
+            pytest.fail("open did not raise")
+        gc.collect()
+
+    assert s3.cat_file(path) == b"old"
+
+
+def test_append_small_object_uses_open_options(s3, monkeypatch):
+    path = f"{test_bucket_name}/append-payer"
+    s3.pipe_file(path, b"old")
+    payers = {}
+    get_kwargs = s3._get_s3_method_kwargs
+
+    def record(method, *args, **kwargs):
+        out = get_kwargs(method, *args, **kwargs)
+        payers.setdefault(method.__name__, set()).add(out.get("RequestPayer"))
+        return out
+
+    monkeypatch.setattr(s3, "_get_s3_method_kwargs", record)
+    with s3.open(path, "ab", requester_pays=True) as f:
+        f.write(b"new")
+
+    assert payers["head_object"] == {"requester"}
+    assert payers["get_object"] == {"requester"}
+    assert s3.cat_file(path) == b"oldnew"
+
+
+@pytest.mark.parametrize("autocommit", [True, False])
+def test_close_after_discard(s3, autocommit):
+    path = f"{test_bucket_name}/discarded"
+    f = s3.open(path, "wb", autocommit=autocommit)
+    f.write(b"abc")
+
+    f.discard()
+    f.close()
+
+    assert not s3.list_multipart_uploads(test_bucket_name)
+    assert not s3.exists(path)
+
+
 def test_bigger_than_block_read(s3):
     with s3.open(test_bucket_name + "/2014-01-01.csv", "rb", block_size=3) as f:
         out = []
