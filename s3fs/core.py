@@ -263,6 +263,20 @@ async def _error_wrapper(func, *, args=(), kwargs=None, retries):
     raise err
 
 
+# Calls that read the content of an existing object
+_OBJECT_READ_METHODS = {"get_object", "copy_object", "upload_part_copy"}
+
+
+def _is_storage_class_error(err):
+    """Whether S3 refused a request because of the object's storage class"""
+    cause = err.__cause__
+    return (
+        isinstance(cause, ClientError)
+        and cause.response["Error"].get("Code") == "InvalidObjectState"
+        and "storage class" in str(err).lower()
+    )
+
+
 def version_id_kw(version_id):
     """Helper to make versionId kwargs.
 
@@ -510,11 +524,70 @@ class S3FileSystem(AsyncFileSystem):
         kw2.pop("Body", None)
         logger.debug("CALL: %s - %s - %s", method.__name__, akwarglist, kw2)
         additional_kwargs = self._get_s3_method_kwargs(method, *akwarglist, **kwargs)
-        return await _error_wrapper(
-            method, kwargs=additional_kwargs, retries=self.retries
-        )
+        try:
+            return await _error_wrapper(
+                method, kwargs=additional_kwargs, retries=self.retries
+            )
+        except PermissionError as err:
+            if (
+                method.__name__ not in _OBJECT_READ_METHODS
+                or not _is_storage_class_error(err)
+            ):
+                raise
+            storage_class = await self._requested_storage_class(additional_kwargs)
+            if storage_class is None:
+                raise
+            raise translate_boto_error(
+                err.__cause__, message=f"{err} (storage class is: {storage_class})"
+            )
 
     call_s3 = sync_wrapper(_call_s3)
+
+    async def _requested_storage_class(self, request):
+        """Storage class of the object that a failed request tried to read
+
+        Parameters
+        ----------
+        request : dict
+            Arguments of the S3 call. For copies, the object being read is the
+            ``CopySource``, not the destination ``Bucket`` and ``Key``.
+
+        Returns
+        -------
+        str, or None if it could not be determined. Lookup failures are only logged,
+        so that the caller can raise the error it already has.
+        """
+        source = request.get("CopySource", request)
+        try:
+            if isinstance(source, str):
+                path, _, version_id = source.partition("?versionId=")
+                bucket, key, _ = self.split_path(path)
+            else:
+                bucket, key = source["Bucket"], source["Key"]
+                version_id = source.get("VersionId")
+
+            if key.endswith("/") or (version_id and not self.version_aware):
+                # _info strips trailing slashes, so would describe another object.
+                # It also refuses a version if not version-aware, and without it
+                # would describe the latest version rather than the one requested
+                head = await self._call_s3(
+                    "head_object",
+                    self.kwargs,
+                    Bucket=bucket,
+                    Key=key,
+                    **version_id_kw(version_id),
+                )
+                return head.get("StorageClass", "STANDARD")
+
+            # A cached listing may predate the object's move to an archive class
+            info = await self._info(
+                f"{bucket}/{key}", refresh=True, version_id=version_id or None
+            )
+        except Exception as e:
+            logger.debug("Could not look up storage class: %s", e)
+            return None
+        # _info can fall back to describing a directory of the same name
+        return info.get("StorageClass") if info["type"] == "file" else None
 
     def _get_s3_method_kwargs(self, method, *akwarglist, **kwargs):
         additional_kwargs = self.s3_additional_kwargs.copy()

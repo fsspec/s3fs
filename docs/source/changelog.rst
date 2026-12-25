@@ -25,6 +25,7 @@ Unreleased
 - Raise translated errors when S3 reports per-object failures for bulk deletes (#838)
 - Recognize readable directories with prefix-scoped S3 permissions (#1049)
 - Retry interrupted chunk reads in parallel ``get_file`` and ``cat_file`` downloads
+- Name the object's storage class in the ``PermissionError`` raised when an archived object cannot be read or copied (#429)
 
 2026.9.0
 --------
