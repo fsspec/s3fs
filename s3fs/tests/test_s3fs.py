@@ -4678,3 +4678,228 @@ def test_rm_multiple_buckets(s3):
 
     assert not any(s3.exists(path) for path in paths)
     assert s3.cat(untouched) == b"keep"
+
+
+STORAGE_CLASS_MESSAGE = "The operation is not valid for the object's storage class"
+NAMED_STORAGE_CLASS_MESSAGE = (
+    f"{STORAGE_CLASS_MESSAGE} (storage class is: DEEP_ARCHIVE)"
+)
+archived = test_bucket_name + "/archived"
+
+
+def put_archived(path=archived, data=b"0123456789"):
+    bucket, key = path.split("/", 1)
+    return get_boto3_client().put_object(
+        Bucket=bucket, Key=key, Body=data, StorageClass="DEEP_ARCHIVE"
+    )
+
+
+def refuse(fs, operation, code, message):
+    """Make S3 answer an operation with a 403 error"""
+
+    def handler(**kwargs):
+        response = {"Error": {"Code": code, "Message": message}, "ResponseMetadata": {}}
+        return MagicMock(status_code=403), response
+
+    fs.s3.meta.events.register(f"before-call.s3.{operation}", handler)
+
+
+def record_calls(fs):
+    calls = []
+    fs.s3.meta.events.register(
+        "before-parameter-build.s3", lambda model, **kwargs: calls.append(model.name)
+    )
+    return calls
+
+
+def assert_names_storage_class(excinfo, message=NAMED_STORAGE_CLASS_MESSAGE):
+    assert excinfo.type is PermissionError
+    assert str(excinfo.value) == message
+    assert isinstance(excinfo.value.__cause__, ClientError)
+    assert excinfo.value.__cause__.response["Error"]["Code"] == "InvalidObjectState"
+
+
+def _read_with_open(fs, tmp_path):
+    with fs.open(archived, "rb") as f:
+        f.read()
+
+
+def _read_with_open_async(fs, tmp_path):
+    async def read():
+        f = await fs.open_async(archived, "rb")
+        await f.read()
+
+    sync(fs.loop, read)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda fs, tmp_path: fs.cat_file(archived), id="cat_file"),
+        pytest.param(
+            lambda fs, tmp_path: fs.cat_file(archived, start=1, end=3),
+            id="cat_file-range",
+        ),
+        pytest.param(
+            lambda fs, tmp_path: fs.cat_file(archived, chunksize=4, max_concurrency=2),
+            id="cat_file-concurrent",
+        ),
+        pytest.param(
+            lambda fs, tmp_path: fs.get(archived, str(tmp_path / "out")), id="get"
+        ),
+        pytest.param(_read_with_open, id="open"),
+        pytest.param(_read_with_open_async, id="open_async"),
+    ],
+)
+def test_archived_read_names_storage_class(s3, tmp_path, read):
+    put_archived()
+    with pytest.raises(PermissionError) as excinfo:
+        read(s3, tmp_path)
+    assert_names_storage_class(excinfo)
+
+
+def test_archived_during_concurrent_get_names_storage_class(s3, tmp_path):
+    s3.pipe_file(archived, b"0123456789")
+    archive_once = iter([put_archived])
+
+    def archive_after_first_response(**kwargs):
+        for archive in archive_once:
+            archive()
+
+    s3.s3.meta.events.register("after-call.s3.GetObject", archive_after_first_response)
+    with pytest.raises(PermissionError) as excinfo:
+        s3.get_file(archived, str(tmp_path / "out"), chunksize=4, max_concurrency=2)
+    assert_names_storage_class(excinfo)
+
+
+def _append(fs):
+    with fs.open(archived, "ab") as f:
+        f.write(b"more")
+
+
+@pytest.mark.parametrize(
+    "operation,size,copy",
+    [
+        pytest.param("CopyObject", 10, lambda fs: fs.copy(archived, a), id="basic"),
+        pytest.param(
+            "CopyObject", 10, lambda fs: fs.setxattr(archived, x="y"), id="setxattr"
+        ),
+        pytest.param(
+            "UploadPartCopy", 2000, lambda fs: fs.copy(archived, a), id="managed"
+        ),
+        pytest.param(
+            "UploadPartCopy", 10, lambda fs: fs.merge(a, [archived]), id="merge"
+        ),
+        pytest.param("UploadPartCopy", 5 * 2**20, _append, id="append"),
+    ],
+)
+def test_archived_copy_names_source_storage_class(
+    s3, monkeypatch, operation, size, copy
+):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 1000)
+    put_archived(data=b"0" * size)
+    # the destination exists in another class, which must not be the one reported
+    s3.pipe_file(a, b"destination")
+    # moto does not raise InvalidObjectState for copies
+    refuse(s3, operation, "InvalidObjectState", STORAGE_CLASS_MESSAGE)
+    with pytest.raises(PermissionError) as excinfo:
+        copy(s3)
+    assert_names_storage_class(excinfo)
+
+
+def test_archived_etag_preserving_copy_names_source_storage_class(s3):
+    with s3.open(
+        archived,
+        "wb",
+        block_size=5 * 2**20,
+        StorageClass="DEEP_ARCHIVE",
+    ) as f:
+        f.write(b"0" * (11 * 2**20))
+    s3.pipe_file(a, b"destination")
+    refuse(s3, "UploadPartCopy", "InvalidObjectState", STORAGE_CLASS_MESSAGE)
+    with pytest.raises(PermissionError) as excinfo:
+        s3.cp_file(archived, a, preserve_etag=True)
+    assert_names_storage_class(excinfo)
+
+
+@pytest.mark.parametrize("version_aware", [True, False])
+@pytest.mark.parametrize("merge", [True, False])
+def test_archived_version_names_its_own_storage_class(s3, version_aware, merge):
+    path = versioned_bucket_name + "/archived"
+    version_id = put_archived(path)["VersionId"]
+    get_boto3_client().put_object(
+        Bucket=versioned_bucket_name, Key="archived", Body=b"latest"
+    )
+    fs = S3FileSystem(
+        client_kwargs={"endpoint_url": endpoint_uri}, version_aware=version_aware
+    )
+    if merge:
+        refuse(fs, "UploadPartCopy", "InvalidObjectState", STORAGE_CLASS_MESSAGE)
+    with pytest.raises(PermissionError) as excinfo:
+        if merge:
+            fs.merge(a, [f"{path}?versionId={version_id}"])
+        else:
+            fs.cat_file(path, version_id=version_id)
+    assert_names_storage_class(excinfo)
+
+
+def test_archived_read_ignores_stale_listing(s3):
+    s3.pipe_file(archived, b"0123456789")
+    s3.ls(test_bucket_name)
+    put_archived()
+    with pytest.raises(PermissionError) as excinfo:
+        s3.cat_file(archived)
+    assert_names_storage_class(excinfo)
+
+
+def test_archived_key_with_trailing_slash_names_its_own_storage_class(s3):
+    put_archived(archived + "/")
+    # a different object, which must not be the one reported
+    s3.pipe_file(archived, b"other")
+    with pytest.raises(PermissionError) as excinfo:
+        s3.cat_file(archived + "/")
+    assert_names_storage_class(excinfo)
+
+
+@pytest.mark.parametrize("same_name_directory", [True, False])
+def test_archived_read_keeps_error_if_lookup_fails(s3, same_name_directory):
+    put_archived()
+    if same_name_directory:
+        s3.pipe_file(archived + "/child", b"")
+    refuse(s3, "HeadObject", "403", "Forbidden")
+    calls = record_calls(s3)
+    with pytest.raises(PermissionError) as excinfo:
+        s3.cat_file(archived, max_concurrency=1)
+    assert_names_storage_class(excinfo, STORAGE_CLASS_MESSAGE)
+    assert "HeadObject" in calls
+
+
+def test_storage_class_looked_up_only_for_storage_class_errors(s3):
+    put_archived()
+    s3.pipe_file(a, b"data")
+    calls = record_calls(s3)
+
+    assert s3.cat_file(a, max_concurrency=1) == b"data"
+    with pytest.raises(FileNotFoundError):
+        s3.cat_file(b, max_concurrency=1)
+    assert calls == ["GetObject", "GetObject"]
+
+    calls.clear()
+    with pytest.raises(PermissionError):
+        s3.cat_file(archived, max_concurrency=1)
+    assert calls == ["GetObject", "HeadObject"]
+
+    refuse(s3, "GetObject", "AccessDenied", "Access Denied")
+    calls.clear()
+    with pytest.raises(PermissionError, match="^Access Denied$"):
+        s3.cat_file(archived, max_concurrency=1)
+    assert calls == ["GetObject"]
+
+
+def test_storage_class_not_looked_up_for_other_invalid_states(s3):
+    put_archived()
+    refuse(s3, "GetObject", "InvalidObjectState", "Some other state")
+    calls = record_calls(s3)
+    with pytest.raises(PermissionError, match="^Some other state$"):
+        s3.cat_file(archived, max_concurrency=1)
+    assert calls == ["GetObject"]
