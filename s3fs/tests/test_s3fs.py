@@ -609,6 +609,64 @@ def test_pickle(s3):
     assert s3.ls("test") == s33.ls("test")
 
 
+def test_pickle_file_version(s3):
+    import pickle
+
+    s3 = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    path = versioned_bucket_name + "/pickled"
+    s3.pipe_file(path, b"first")
+    first = s3.info(path)["VersionId"]
+    s3.pipe_file(path, b"second one")
+
+    with s3.open(path, "rb", version_id=first) as f:
+        f.seek(1)
+        with pickle.loads(pickle.dumps(f)) as f2:
+            assert f2.version_id == first
+            assert f2.tell() == 1
+            assert f2.read() == b"irst"
+
+    # without an explicit version, the file stays on the one that was opened
+    with s3.open(path, "rb") as f:
+        s3.pipe_file(path, b"third")
+        with pickle.loads(pickle.dumps(f)) as f2:
+            assert f2.read() == f.read() == b"second one"
+
+
+def test_pickle_file_options(s3):
+    import pickle
+
+    path = test_bucket_name + "/test/accounts.1.json"
+    kwargs = {"ExpectedBucketOwner": "123456789012"}
+    with s3.open(path, "rb", requester_pays=True, fill_cache=False, **kwargs) as f:
+        with pickle.loads(pickle.dumps(f)) as f2:
+            assert f2.req_kw == f.req_kw == {"RequestPayer": "requester"}
+            assert f2.read_kw == f.read_kw
+            assert f2.fill_cache is False
+            assert f2.s3_additional_kwargs == kwargs
+            assert f2.read() == files["test/accounts.1.json"]
+
+
+@pytest.mark.parametrize("local_check", [False, True])
+def test_pickle_file_changed(s3, local_check):
+    import pickle
+
+    s3 = S3FileSystem(
+        local_expiry_check=local_check,
+        anon=False,
+        client_kwargs={"endpoint_url": endpoint_uri},
+    )
+    path = test_bucket_name + "/pickled"
+    s3.pipe_file(path, b"123")
+    with s3.open(path, "rb") as f:
+        data = pickle.dumps(f)
+    s3.pipe_file(path, b"ABCDEFG")
+    with pickle.loads(data) as f2:
+        with pytest.raises(FileExpired):
+            f2.read()
+
+
 def test_ls_touch(s3):
     assert not s3.exists(test_bucket_name + "/tmp/test")
     s3.touch(a)
