@@ -2824,6 +2824,22 @@ class S3File(AbstractBufferedFile):
                 "IfMatch": self.details["ETag"],
             }
 
+    def __reduce__(self):
+        func, (*args, kwargs) = super().__reduce__()
+        kwargs = {
+            **kwargs,
+            **self.s3_additional_kwargs,
+            "fill_cache": self.fill_cache,
+            "requester_pays": bool(self.req_kw),
+        }
+        if self.fs.version_aware:
+            kwargs["version_id"] = self.version_id
+        # The size is known when reopening, so the object is not looked up again.
+        # Carry over what was found the first time, so that reads still fail if the
+        # object has changed since the file was opened.
+        state = {"_details": self._details, "read_kw": self.read_kw}
+        return func, (*args, kwargs), state
+
     def _call_s3(self, method, *kwarglist, **kwargs):
         return self.fs.call_s3(
             method,
