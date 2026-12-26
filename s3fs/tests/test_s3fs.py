@@ -2784,38 +2784,34 @@ def test_readinto(s3):
     assert contents.startswith(b"Hello, World!")
 
 
-def test_change_defaults_only_subsequent():
+def test_change_defaults_only_subsequent(monkeypatch):
     """Test for Issue #135
 
     Ensure that changing the default block size doesn't affect existing file
     systems that were created using that default. It should only affect file
     systems created after the change.
     """
-    try:
-        S3FileSystem.cachable = False  # don't reuse instances with same pars
+    monkeypatch.setattr(S3FileSystem, "cachable", False)
 
-        fs_default = S3FileSystem(client_kwargs={"endpoint_url": endpoint_uri})
-        assert fs_default.default_block_size == 50 * (1024**2)
+    fs_default = S3FileSystem(client_kwargs={"endpoint_url": endpoint_uri})
+    assert fs_default.default_block_size == 50 * (1024**2)
 
-        fs_overridden = S3FileSystem(
-            default_block_size=64 * (1024**2),
-            client_kwargs={"endpoint_url": endpoint_uri},
-        )
-        assert fs_overridden.default_block_size == 64 * (1024**2)
+    fs_overridden = S3FileSystem(
+        default_block_size=64 * (1024**2),
+        client_kwargs={"endpoint_url": endpoint_uri},
+    )
+    assert fs_overridden.default_block_size == 64 * (1024**2)
 
-        # Suppose I want all subsequent file systems to have a block size of 1 GiB
-        # instead of 5 MiB:
-        S3FileSystem.default_block_size = 1024**3
+    # Suppose I want all subsequent file systems to have a block size of 1 GiB
+    # instead of 50 MiB:
+    monkeypatch.setattr(S3FileSystem, "default_block_size", 1024**3)
 
-        fs_big = S3FileSystem(client_kwargs={"endpoint_url": endpoint_uri})
-        assert fs_big.default_block_size == 1024**3
+    fs_big = S3FileSystem(client_kwargs={"endpoint_url": endpoint_uri})
+    assert fs_big.default_block_size == 1024**3
 
-        # Test the other file systems created to see if their block sizes changed
-        assert fs_overridden.default_block_size == 64 * (1024**2)
-        assert fs_default.default_block_size == 50 * (1024**2)
-    finally:
-        S3FileSystem.default_block_size = 5 * (1024**2)
-        S3FileSystem.cachable = True
+    # Test the other file systems created to see if their block sizes changed
+    assert fs_overridden.default_block_size == 64 * (1024**2)
+    assert fs_default.default_block_size == 50 * (1024**2)
 
 
 def test_cache_after_copy(s3):
@@ -3865,7 +3861,7 @@ def test_exists_isdir(s3):
 
 def test_list_del_multipart(s3):
     path = test_bucket_name + "/afile"
-    f = s3.open(path, "wb")
+    f = s3.open(path, "wb", block_size=5 * 2**20)
     f.write(b"0" * 6 * 2**20)
 
     out = s3.list_multipart_uploads(test_bucket_name)
