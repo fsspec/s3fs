@@ -1172,7 +1172,7 @@ class S3FileSystem(AsyncFileSystem):
             # else: # do nothing as bucket is already created.
         elif not key or create_parents:
             if acl and acl not in buck_acls:
-                raise ValueError("ACL not in %s", buck_acls)
+                raise ValueError(f"ACL {acl!r} not in {sorted(buck_acls)}")
             try:
                 params = {"Bucket": bucket}
                 if acl:
@@ -2235,7 +2235,7 @@ class S3FileSystem(AsyncFileSystem):
             )
         elif key:
             if acl not in key_acls:
-                raise ValueError("ACL not in %s", key_acls)
+                raise ValueError(f"ACL {acl!r} not in {sorted(key_acls)}")
             await self._call_s3(
                 "put_object_acl",
                 kwargs,
@@ -2246,7 +2246,7 @@ class S3FileSystem(AsyncFileSystem):
             )
         if not key:
             if acl not in buck_acls:
-                raise ValueError("ACL not in %s", buck_acls)
+                raise ValueError(f"ACL {acl!r} not in {sorted(buck_acls)}")
             await self._call_s3("put_bucket_acl", kwargs, Bucket=bucket, ACL=acl)
 
     chmod = sync_wrapper(_chmod)
@@ -2743,7 +2743,7 @@ class S3File(AbstractBufferedFile):
         self.version_id = _coalesce_version_id(version_id, path_version_id)
         self.acl = acl
         if self.acl and self.acl not in key_acls:
-            raise ValueError("ACL not in %s", key_acls)
+            raise ValueError(f"ACL {acl!r} not in {sorted(key_acls)}")
         self.mpu = None
         self.parts = None
         self.fill_cache = fill_cache
