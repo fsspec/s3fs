@@ -1,10 +1,46 @@
 import errno
+import io
 import logging
 from contextlib import contextmanager, AsyncExitStack
 from botocore.exceptions import ClientError
 
 
 logger = logging.getLogger("s3fs")
+
+
+class _MemoryViewReader(io.RawIOBase):
+    """Seekable request body backed by a byte view, without copying it up front."""
+
+    def __init__(self, view):
+        self.view = view
+        self.pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_CUR:
+            offset += self.pos
+        elif whence == io.SEEK_END:
+            offset += len(self.view)
+        elif whence != io.SEEK_SET:
+            raise ValueError("Invalid whence")
+        if offset < 0:
+            raise ValueError("Negative seek position")
+        self.pos = offset
+        return offset
+
+    def readinto(self, buffer):
+        chunk = self.view[self.pos : self.pos + len(buffer)]
+        buffer[: len(chunk)] = chunk
+        self.pos += len(chunk)
+        return len(chunk)
 
 
 @contextmanager
