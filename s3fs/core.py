@@ -1480,6 +1480,10 @@ class S3FileSystem(AsyncFileSystem):
             )
             etag = _check_etag(resp, etag, f"{bucket}/{key}")
             try:
+                # The size was looked up before, so its ETag is not known here
+                total = resp.get("ContentRange", "").rpartition("/")[2]
+                if version_id is None and total not in ("", "*", str(content_length)):
+                    raise FileExpired(filename=f"{bucket}/{key}", e_tag=None)
                 data = await resp["Body"].read()
             finally:
                 resp["Body"].close()

@@ -1454,6 +1454,18 @@ def test_cat_file_parallel_object_changed(s3, changing_object):
         s3.cat_file(path, chunksize=100, max_concurrency=2)
 
 
+@pytest.mark.parametrize("new_size", [350, 450])
+def test_cat_file_parallel_size_changed(s3, new_size):
+    path = test_bucket_name + "/changing"
+    s3.pipe_file(path, b"a" * 400)
+    s3.ls(test_bucket_name)  # cat_file takes the size from this listing
+    get_boto3_client().put_object(
+        Bucket=test_bucket_name, Key="changing", Body=b"b" * new_size
+    )
+    with pytest.raises(FileExpired):
+        s3.cat_file(path, chunksize=100, max_concurrency=2)
+
+
 def test_get_file_object_changed_before_retry(
     s3, tmp_path, monkeypatch, changing_object
 ):
