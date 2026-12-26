@@ -2506,6 +2506,24 @@ def test_public_file(s3):
     assert s.cat(other_bucket_name + "/see_me") == b"hello"
 
 
+def test_unsupported_acl(s3):
+    s3.touch(test_bucket_name + "/afile")
+
+    # a predefined ACL for objects that buckets do not support
+    acl = "aws-exec-read"
+    msg = f"ACL '{acl}' not in .*'authenticated-read', 'private', 'public-read'"
+    with pytest.raises(ValueError, match=msg):
+        s3.mkdir("new-bucket", acl=acl)
+    with pytest.raises(ValueError, match=msg):
+        s3.chmod(test_bucket_name, acl=acl)
+
+    msg = "ACL 'public' not in .*'private', 'public-read', 'public-read-write'"
+    with pytest.raises(ValueError, match=msg):
+        s3.chmod(test_bucket_name + "/afile", acl="public")
+    with pytest.raises(ValueError, match=msg):
+        s3.open(test_bucket_name + "/afile", "wb", acl="public")
+
+
 def test_upload_with_s3fs_prefix(s3):
     path = "s3://test/prefix/key"
 

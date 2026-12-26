@@ -7,6 +7,7 @@ Unreleased
 - Accept ``s3://`` URLs and trailing slashes for the bucket in ``rmdir``, and ``s3://`` URLs for the source files in ``merge``.
 - Preserve per-call request options when recursively changing object ACLs.
 - Honor object version selectors in async streamed reads.
+- Name the rejected ACL and the supported ones in the error message for an unsupported ACL.
 
 - Preserve exclusive-create conditions and file options when committing empty files.
 - Forward per-call S3 request options through single-object and batched deletes.
