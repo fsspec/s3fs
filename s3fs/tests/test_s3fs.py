@@ -1413,6 +1413,101 @@ def test_get_file_parallel_integrity(s3, tmpdir, factor):
         assert f.read() == data
 
 
+@pytest.fixture()
+def changing_object(s3, monkeypatch):
+    """Object that is replaced after a number of further GET requests"""
+    path = test_bucket_name + "/changing"
+    client = get_boto3_client()
+    call_s3 = s3._call_s3
+
+    def put(char):
+        client.put_object(Bucket=test_bucket_name, Key="changing", Body=char * 400)
+
+    def replace_after(n_requests):
+        requests_left = n_requests
+
+        async def replace_between_requests(method, *args, **kwargs):
+            nonlocal requests_left
+            out = await call_s3(method, *args, **kwargs)
+            if method == "get_object":
+                requests_left -= 1
+                if requests_left == 0:
+                    put(b"b")
+            return out
+
+        monkeypatch.setattr(s3, "_call_s3", replace_between_requests)
+        return path
+
+    put(b"a")
+    return replace_after
+
+
+def test_get_file_parallel_object_changed(s3, tmp_path, changing_object):
+    path = changing_object(3)  # to find the size, and the first two chunks
+    with pytest.raises(FileExpired):
+        s3.get_file(path, tmp_path / "out", chunksize=100, max_concurrency=2)
+
+
+def test_cat_file_parallel_object_changed(s3, changing_object):
+    path = changing_object(2)
+    with pytest.raises(FileExpired):
+        s3.cat_file(path, chunksize=100, max_concurrency=2)
+
+
+def test_get_file_object_changed_before_retry(
+    s3, tmp_path, monkeypatch, changing_object
+):
+    path = changing_object(1)
+    call_s3 = s3._call_s3
+    bodies = []
+
+    class DroppedBody:
+        """Sends 150 bytes, and then the connection is lost"""
+
+        def __init__(self, body):
+            self.body = body
+            self.sent = False
+
+        async def read(self, *args):
+            if self.sent:
+                raise socket.timeout
+            self.sent = True
+            return await self.body.read(150)
+
+        def close(self):
+            self.body.close()
+
+    async def drop_first_body(method, *args, **kwargs):
+        out = await call_s3(method, *args, **kwargs)
+        if method == "get_object":
+            if not bodies:
+                out["Body"] = DroppedBody(out["Body"])
+            bodies.append(out["Body"])
+        return out
+
+    monkeypatch.setattr(s3, "_call_s3", drop_first_body)
+    with pytest.raises(FileExpired):
+        s3.get_file(path, tmp_path / "out", max_concurrency=1)
+    assert len(bodies) == 2
+
+
+def test_parallel_download_of_unchanged_contents(s3, tmp_path):
+    # Writing the same bytes again keeps the ETag, so there is nothing to mix up
+    path = test_bucket_name + "/unchanged"
+    s3.pipe_file(path, b"a" * 400)
+
+    class Rewrite(Callback):
+        def relative_update(self, inc=1):
+            super().relative_update(inc)
+            get_boto3_client().put_object(
+                Bucket=test_bucket_name, Key="unchanged", Body=b"a" * 400
+            )
+
+    out = tmp_path / "out"
+    s3.get_file(path, out, chunksize=100, max_concurrency=2, callback=Rewrite())
+    assert out.read_bytes() == b"a" * 400
+
+
 @pytest.mark.parametrize("method", ["get_file", "cat_file"])
 @pytest.mark.parametrize("error", [None, OSError, asyncio.CancelledError])
 def test_parallel_download_closes_bodies(tmp_path, monkeypatch, method, error):
