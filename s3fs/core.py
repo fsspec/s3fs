@@ -263,6 +263,19 @@ async def _error_wrapper(func, *, args=(), kwargs=None, retries):
     raise err
 
 
+def _check_etag(resp, etag, path):
+    """Make sure that ``resp`` has the same object as an earlier response
+
+    ``etag`` is the ETag of the earlier response, or None if this is the first
+    one. Returns the ETag that later responses have to match.
+    """
+    new_etag = resp.get("ETag")
+    if etag and new_etag and new_etag != etag:
+        resp["Body"].close()
+        raise FileExpired(filename=path, e_tag=etag)
+    return etag or new_etag
+
+
 def version_id_kw(version_id):
     """Helper to make versionId kwargs.
 
@@ -1452,8 +1465,10 @@ class S3FileSystem(AsyncFileSystem):
         version_id=None,
     ):
         max_concurrency = max_concurrency or self.max_concurrency
+        etag = None
 
         async def _read_chunk(start, end):
+            nonlocal etag
             kw = self.req_kw.copy()
             kw["Range"] = f"bytes={start}-{end}"
             resp = await self._call_s3(
@@ -1463,7 +1478,12 @@ class S3FileSystem(AsyncFileSystem):
                 **version_id_kw(version_id),
                 **kw,
             )
+            etag = _check_etag(resp, etag, f"{bucket}/{key}")
             try:
+                # The size was looked up before, so its ETag is not known here
+                total = resp.get("ContentRange", "").rpartition("/")[2]
+                if version_id is None and total not in ("", "*", str(content_length)):
+                    raise FileExpired(filename=f"{bucket}/{key}", e_tag=None)
                 data = await resp["Body"].read()
             finally:
                 resp["Body"].close()
@@ -1706,6 +1726,7 @@ class S3FileSystem(AsyncFileSystem):
         callback=_DEFAULT_CALLBACK,
         max_concurrency=None,
         version_id=None,
+        etag=None,
         **kwargs,
     ):
         max_concurrency = max_concurrency or self.max_concurrency
@@ -1720,6 +1741,7 @@ class S3FileSystem(AsyncFileSystem):
                 **version_id_kw(version_id),
                 **kw,
             )
+            _check_etag(resp, etag, f"{bucket}/{key}")
             try:
                 data = await resp["Body"].read()
             finally:
@@ -1766,8 +1788,10 @@ class S3FileSystem(AsyncFileSystem):
         if os.path.isdir(lpath):
             return
         bucket, key, vers = self.split_path(rpath)
+        etag = None
 
         async def _open_file(range: int):
+            nonlocal etag
             kw = {**self.req_kw, **kwargs}
             if range:
                 kw["Range"] = f"bytes={range}-"
@@ -1778,6 +1802,7 @@ class S3FileSystem(AsyncFileSystem):
                 **version_id_kw(version_id or vers),
                 **kw,
             )
+            etag = _check_etag(resp, etag, f"{bucket}/{key}")
             return resp["Body"], resp.get("ContentLength", None)
 
         body, content_length = await _open_file(range=0)
@@ -1800,6 +1825,7 @@ class S3FileSystem(AsyncFileSystem):
                 callback=callback,
                 max_concurrency=max_concurrency,
                 version_id=version_id or vers,
+                etag=etag,
                 **kwargs,
             )
 
