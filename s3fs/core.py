@@ -33,7 +33,13 @@ from botocore.exceptions import ClientError, HTTPClientError, ParamValidationErr
 from botocore.parsers import ResponseParserError
 
 from s3fs.errors import translate_boto_error
-from s3fs.utils import S3BucketRegionCache, ParamKwargsHelper, _get_brange, FileExpired
+from s3fs.utils import (
+    S3BucketRegionCache,
+    ParamKwargsHelper,
+    _get_brange,
+    FileExpired,
+    _MemoryViewReader,
+)
 
 # ClientPayloadError can be thrown during an incomplete read. aiohttp is a dependency of
 # aiobotocore, we guard the import here in case this dependency is replaced in a future version
@@ -213,6 +219,10 @@ async def _error_wrapper(func, *, args=(), kwargs=None, retries):
         wait_time = min(1.7**i * 0.1, 15)
 
         try:
+            # Botocore needs a file-like body. Start each retry at byte zero.
+            if isinstance(kwargs.get("Body"), memoryview):
+                body = _MemoryViewReader(kwargs["Body"].cast("B"))
+                return await func(*args, **dict(kwargs, Body=body))
             return await func(*args, **kwargs)
         except S3_RETRYABLE_ERRORS as e:
             err = e
@@ -1502,6 +1512,9 @@ class S3FileSystem(AsyncFileSystem):
         if version_id:
             raise ValueError("Cannot write to an explicit versioned file!")
         concurrency = max_concurrency or self.max_concurrency
+        if isinstance(data, memoryview):
+            # S3 part sizes and offsets count bytes, not elements.
+            data = data.cast("B")
         size = len(data)
         if mode == "create":
             match = {"IfNoneMatch": "*"}

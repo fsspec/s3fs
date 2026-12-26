@@ -1906,11 +1906,39 @@ def test_put_file_does_not_truncate(s3, tmpdir, factor):
     assert s3.size(test_bucket_name + "/temp") == factor * chunksize
 
 
+@pytest.mark.parametrize("size", [0, 16, 10 * 2**20 + 8])
+def test_pipe_memoryview(s3, size):
+    # Use a non-byte format so len(view) is not the upload size.
+    data = (bytes(range(251)) * (size // 251 + 1))[:size]
+    view = memoryview(data).cast("I")
+    s3.pipe(a, view, chunksize=5 * 2**20, max_concurrency=2)
+    assert s3.cat(a) == data
+
+
 @pytest.mark.parametrize("size", [2**10, 2**20, 10 * 2**20])
 def test_pipe_cat_big(s3, size):
     data = b"1234567890A" * size
     s3.pipe(test_bucket_name + "/bigfile", data)
     assert s3.cat(test_bucket_name + "/bigfile") == data
+
+
+def test_memoryview_body_retry():
+    data = bytearray(b"abcdef")
+    attempts = []
+
+    async def put(Body):
+        attempts.append(Body.read(2))
+        if len(attempts) == 1:
+            raise socket.timeout()
+        assert Body.seek(0, io.SEEK_END) == len(data)
+        Body.seek(0)
+        return Body.read()
+
+    result = asyncio.run(
+        s3fs.core._error_wrapper(put, kwargs={"Body": memoryview(data)}, retries=2)
+    )
+    assert attempts == [b"ab", b"ab"]
+    assert result == data
 
 
 @pytest.mark.parametrize(

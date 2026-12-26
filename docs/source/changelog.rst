@@ -4,6 +4,8 @@ Changelog
 Unreleased
 ----------
 
+- Support C-contiguous ``memoryview`` inputs to ``pipe`` and ``pipe_file`` without copying the full buffer up front (#959).
+
 - Accept ``s3://`` URLs and trailing slashes for the bucket in ``rmdir``, and ``s3://`` URLs for the source files in ``merge``.
 - Preserve per-call request options when recursively changing object ACLs.
 - Honor object version selectors in async streamed reads.
