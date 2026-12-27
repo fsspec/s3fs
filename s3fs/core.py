@@ -1180,7 +1180,8 @@ class S3FileSystem(AsyncFileSystem):
                 region_name = kwargs.get("region_name", None) or self.client_kwargs.get(
                     "region_name", None
                 )
-                if region_name:
+                # us-east-1 is the default and not a valid LocationConstraint
+                if region_name and region_name != "us-east-1":
                     params["CreateBucketConfiguration"] = {
                         "LocationConstraint": region_name
                     }

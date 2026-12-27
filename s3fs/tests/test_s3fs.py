@@ -842,6 +842,19 @@ def test_mkdir_client_region_name(s3):
     assert bucket in s3.ls("/")
 
 
+def test_mkdir_default_region_name(s3):
+    # S3 rejects an explicit LocationConstraint for its default region
+    s3.mkdir("test1_bucket", region_name="us-east-1")
+    assert s3.exists("test1_bucket")
+
+    s3 = S3FileSystem(
+        anon=False,
+        client_kwargs={"region_name": "us-east-1", "endpoint_url": endpoint_uri},
+    )
+    s3.mkdir("test2_bucket")
+    assert s3.exists("test2_bucket")
+
+
 def test_makedirs(s3):
     bucket = "test_makedirs_bucket"
     test_file = bucket + "/a/b/c/file"
