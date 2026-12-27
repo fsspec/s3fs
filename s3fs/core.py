@@ -2808,6 +2808,7 @@ class S3File(AbstractBufferedFile):
                 self.write(self.fs.cat(self.path))
             else:
                 self.append_block = True
+                self._append_size = loc
             self.loc = loc
 
             # Reflect head
@@ -2848,18 +2849,29 @@ class S3File(AbstractBufferedFile):
         self.mpu = self._call_s3("create_multipart_upload", **kw)
 
         if self.append_block:
-            # use existing data in key when appending,
-            # and block is big enough
-            out = self._call_s3(
-                "upload_part_copy",
-                self.s3_additional_kwargs,
-                Bucket=self.bucket,
-                Key=self.key,
-                PartNumber=1,
-                UploadId=self.mpu["UploadId"],
-                CopySource=self.path,
-            )
-            self.parts.append({"PartNumber": 1, "ETag": out["CopyPartResult"]["ETag"]})
+            # Balance the copied parts so the last one is not below part_min:
+            # appended data will follow it, so it is not the final upload part.
+            num_parts = (self._append_size + self.part_max - 1) // self.part_max
+            part_size = (self._append_size + num_parts - 1) // num_parts
+            for start in range(0, self._append_size, part_size):
+                copy_kwargs = {}
+                if num_parts > 1:
+                    end = min(start + part_size, self._append_size) - 1
+                    copy_kwargs["CopySourceRange"] = f"bytes={start}-{end}"
+                part_number = len(self.parts) + 1
+                out = self._call_s3(
+                    "upload_part_copy",
+                    self.s3_additional_kwargs,
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    PartNumber=part_number,
+                    UploadId=self.mpu["UploadId"],
+                    CopySource=self.path,
+                    **copy_kwargs,
+                )
+                self.parts.append(
+                    {"PartNumber": part_number, "ETag": out["CopyPartResult"]["ETag"]}
+                )
 
     def metadata(self, refresh=False, **kwargs):
         """Return metadata of file.
