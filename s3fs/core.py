@@ -916,7 +916,12 @@ class S3FileSystem(AsyncFileSystem):
         delimiter="/",
         prefix="",
         versions=False,
+        page_size=None,
     ):
+        if page_size is not None and (
+            type(page_size) is not int or not 1 <= page_size <= 1000
+        ):
+            raise ValueError("page_size must be an integer between 1 and 1000")
         bucket, key, _ = self.split_path(path)
         # A caller-supplied prefix is a stem filter, so the listing is partial
         # and must not be cached. Capture it before prefix is overwritten below.
@@ -933,6 +938,7 @@ class S3FileSystem(AsyncFileSystem):
                 async for c in self._iterdir(
                     bucket,
                     max_items=max_items,
+                    page_size=page_size,
                     delimiter=delimiter,
                     prefix=prefix,
                     versions=versions,
@@ -952,7 +958,13 @@ class S3FileSystem(AsyncFileSystem):
         return self.dircache[path]
 
     async def _iterdir(
-        self, bucket, max_items=None, delimiter="/", prefix="", versions=False
+        self,
+        bucket,
+        max_items=None,
+        delimiter="/",
+        prefix="",
+        versions=False,
+        page_size=None,
     ):
         """Iterate asynchronously over files and directories under `prefix`.
 
@@ -969,7 +981,9 @@ class S3FileSystem(AsyncFileSystem):
             method = "list_objects_v2"
             contents_key = "Contents"
         kwargs = dict(Bucket=bucket, Prefix=prefix, Delimiter=delimiter, **self.req_kw)
-        if max_items is not None:
+        if page_size is not None:
+            kwargs["MaxKeys"] = page_size
+        elif max_items is not None:
             kwargs["MaxKeys"] = 2 * max_items
         remaining = max_items
         async for i in self._list_pages(method, **kwargs):
@@ -1251,7 +1265,9 @@ class S3FileSystem(AsyncFileSystem):
             return files
         return self.dircache[""]
 
-    async def _ls(self, path, detail=False, refresh=False, versions=False):
+    async def _ls(
+        self, path, detail=False, refresh=False, versions=False, page_size=None
+    ):
         """List files in given bucket, or list of buckets.
 
         Listing is cached unless `refresh=True`.
@@ -1265,16 +1281,25 @@ class S3FileSystem(AsyncFileSystem):
             location at which to list files
         refresh : bool (=False)
             if False, look in local cache for file details first
+        page_size : int, optional
+            Maximum number of keys per object listing request (1 to 1000).
+            All pages are returned. This does not affect cached listings or
+            the list of buckets. By default S3 chooses the page size.
         """
         path = self._strip_protocol(path).rstrip("/")
         if path in ["", "/"]:
             files = await self._lsbuckets(refresh)
         else:
-            files = await self._lsdir(path, refresh, versions=versions)
+            files = await self._lsdir(
+                path, refresh, versions=versions, page_size=page_size
+            )
             if not files and "/" in path:
                 try:
                     files = await self._lsdir(
-                        self._parent(path), refresh=refresh, versions=versions
+                        self._parent(path),
+                        refresh=refresh,
+                        versions=versions,
+                        page_size=page_size,
                     )
                 except OSError:
                     pass
