@@ -3912,6 +3912,85 @@ def test_copy_and_append_tags_unexpected_error_propagates(s3, monkeypatch):
     assert exc_info.value.errno == errno.EIO
 
 
+def test_multipart_copy_tagging_directive_copy_read_error_keeps_default_tags(
+    s3, monkeypatch, caplog
+):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    monkeypatch.setitem(s3.s3_additional_kwargs, "Tagging", "default=1")
+    source = test_bucket_name + "/tags-copy-err-default-src"
+    target = test_bucket_name + "/tags-copy-err-default-dst"
+    data = b"f" * (6 * 2**20)
+    s3.pipe_file(source, data)
+
+    orig_call_s3 = s3._call_s3
+
+    async def failing_get_tagging(method, *akwarglist, **kwargs):
+        if method == "get_object_tagging":
+            raise PermissionError(errno.EACCES, "Access Denied")
+        return await orig_call_s3(method, *akwarglist, **kwargs)
+
+    monkeypatch.setattr(s3, "_call_s3", failing_get_tagging)
+
+    with caplog.at_level("WARNING", logger="s3fs"):
+        s3.cp_file(source, target, TaggingDirective="COPY")
+
+    monkeypatch.setattr(s3, "_call_s3", orig_call_s3)
+    assert s3.get_tags(target) == {"default": "1"}
+    assert any("Could not read object tags" in r.message for r in caplog.records)
+
+
+def test_multipart_copy_expected_bucket_owner_scoping(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/tags-owner-src"
+    target = test_bucket_name + "/tags-owner-dst"
+    data = b"g" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    s3.put_tags(source, {"env": "prod"})
+
+    seen_tag_kwargs = []
+    orig_call_s3 = s3._call_s3
+
+    async def recording_call_s3(method, *akwarglist, **kwargs):
+        if method == "get_object_tagging":
+            merged = {}
+            for d in akwarglist:
+                merged.update(d)
+            merged.update(kwargs)
+            seen_tag_kwargs.append(merged)
+            return {"TagSet": [{"Key": "env", "Value": "prod"}]}
+        # Strip owner kwargs before moto call if needed
+        cleaned_args = [
+            {
+                k: v
+                for k, v in d.items()
+                if k not in ("ExpectedBucketOwner", "CopySourceExpectedBucketOwner")
+            }
+            for d in akwarglist
+        ]
+        cleaned_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("ExpectedBucketOwner", "CopySourceExpectedBucketOwner")
+        }
+        return await orig_call_s3(method, *cleaned_args, **cleaned_kwargs)
+
+    monkeypatch.setattr(s3, "_call_s3", recording_call_s3)
+
+    s3.cp_file(
+        source,
+        target,
+        ExpectedBucketOwner="222222222222",
+        CopySourceExpectedBucketOwner="111111111111",
+    )
+    assert len(seen_tag_kwargs) == 1
+    assert seen_tag_kwargs[0].get("ExpectedBucketOwner") == "111111111111"
+
+    seen_tag_kwargs.clear()
+    s3.cp_file(source, target + "2", ExpectedBucketOwner="222222222222")
+    assert len(seen_tag_kwargs) == 1
+    assert "ExpectedBucketOwner" not in seen_tag_kwargs[0]
+
+
 def test_sync_from_wihin_async(s3):
     # if treating as sync but within an even loop, e.g., calling from jupyter;
     # IO happens on dedicated thread.
