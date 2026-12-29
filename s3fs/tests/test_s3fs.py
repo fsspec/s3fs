@@ -3646,6 +3646,272 @@ def test_copy_keeps_source_metadata(s3, monkeypatch, preserve_etag, managed_copy
     assert s3.cat_file(target) == data
 
 
+@pytest.mark.parametrize("preserve_etag", [False, True])
+@pytest.mark.parametrize("managed_copy", [False, True])
+def test_copy_keeps_source_tags(s3, monkeypatch, preserve_etag, managed_copy):
+    if managed_copy:
+        monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    suffix = f"{preserve_etag}-{managed_copy}"
+    source = f"{test_bucket_name}/multipart-tags-source-{suffix}"
+    target = f"{test_bucket_name}/multipart-tags-target-{suffix}"
+    data = b"a" * (10 * 2**20)
+    s3.pipe_file(source, data, chunksize=5 * 2**20)
+    tags = {"k": "v", "space key": "a b+c=d/e:f@g", "empty": ""}
+    s3.put_tags(source, tags)
+    source_etag = s3.info(source)["ETag"]
+
+    s3.cp_file(source, target, preserve_etag=preserve_etag)
+
+    assert s3.get_tags(target) == tags
+    assert s3.cat_file(target) == data
+    if preserve_etag:
+        assert s3.info(target)["ETag"] == source_etag
+
+
+def test_mv_keeps_source_tags(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/mv-tags-source"
+    target = test_bucket_name + "/mv-tags-target"
+    data = b"b" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    tags = {"env": "prod", "owner": "data"}
+    s3.put_tags(source, tags)
+
+    s3.mv(source, target)
+
+    assert not s3.exists(source)
+    assert s3.get_tags(target) == tags
+    assert s3.cat_file(target) == data
+
+
+def test_copy_multipart_tagging_override_and_replace(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/multipart-tags-override-src"
+    data = b"c" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    s3.put_tags(source, {"orig": "1"})
+
+    target_cleared = test_bucket_name + "/multipart-tags-cleared"
+    s3.cp_file(source, target_cleared, TaggingDirective="REPLACE")
+    assert s3.get_tags(target_cleared) == {}
+
+    target_replaced = test_bucket_name + "/multipart-tags-replaced"
+    s3.cp_file(source, target_replaced, Tagging="new=2", TaggingDirective="REPLACE")
+    assert s3.get_tags(target_replaced) == {"new": "2"}
+
+    target_explicit = test_bucket_name + "/multipart-tags-explicit"
+    s3.cp_file(source, target_explicit, Tagging="explicit=3")
+    assert s3.get_tags(target_explicit) == {"explicit": "3"}
+
+
+def test_copy_and_append_untagged_object(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/untagged-src"
+    target_managed = test_bucket_name + "/untagged-dst-managed"
+    target_etag = test_bucket_name + "/untagged-dst-etag"
+    data = b"u" * (10 * 2**20)
+    s3.pipe_file(source, data, chunksize=5 * 2**20)
+
+    s3.cp_file(source, target_managed)
+    assert s3.get_tags(target_managed) == {}
+    assert s3.cat_file(target_managed) == data
+
+    s3.cp_file(source, target_etag, preserve_etag=True)
+    assert s3.get_tags(target_etag) == {}
+    assert s3.cat_file(target_etag) == data
+
+    small = test_bucket_name + "/untagged-append-small"
+    s3.pipe_file(small, b"abc")
+    with s3.open(small, "ab") as f:
+        f.write(b"def")
+    assert s3.get_tags(small) == {}
+    assert s3.cat_file(small) == b"abcdef"
+
+    large = test_bucket_name + "/untagged-append-large"
+    large_data = b"l" * (6 * 2**20)
+    s3.pipe_file(large, large_data)
+    with s3.open(large, "ab") as f:
+        f.write(b"tail")
+    assert s3.get_tags(large) == {}
+    assert s3.cat_file(large) == large_data + b"tail"
+
+
+def test_copy_and_append_versioned_keeps_source_tags(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    fs = S3FileSystem(
+        anon=False, version_aware=True, client_kwargs={"endpoint_url": endpoint_uri}
+    )
+    source = versioned_bucket_name + "/versioned-tags-src"
+    data_v1 = b"1" * (6 * 2**20)
+    data_v2 = b"2" * (6 * 2**20)
+
+    fs.pipe_file(source, data_v1)
+    v1 = fs.info(source)["VersionId"]
+    fs.call_s3(
+        "put_object_tagging",
+        Bucket=versioned_bucket_name,
+        Key="versioned-tags-src",
+        VersionId=v1,
+        Tagging={"TagSet": [{"Key": "ver", "Value": "1"}]},
+    )
+
+    fs.pipe_file(source, data_v2)
+    v2 = fs.info(source)["VersionId"]
+    fs.call_s3(
+        "put_object_tagging",
+        Bucket=versioned_bucket_name,
+        Key="versioned-tags-src",
+        VersionId=v2,
+        Tagging={"TagSet": [{"Key": "ver", "Value": "2"}]},
+    )
+
+    target = versioned_bucket_name + "/versioned-tags-dst"
+    fs.cp_file(f"{source}?versionId={v1}", target)
+    assert fs.get_tags(target) == {"ver": "1"}
+    assert fs.cat_file(target) == data_v1
+
+    with fs.open(f"{source}?versionId={v1}", "ab") as f:
+        f.write(b"tail")
+    assert fs.get_tags(source) == {"ver": "1"}
+
+
+def test_copy_and_append_fs_additional_kwargs_tagging(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/fs-kwargs-tags-src"
+    untagged = test_bucket_name + "/fs-kwargs-untagged-src"
+    data = b"f" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    s3.put_tags(source, {"src": "1"})
+    s3.pipe_file(untagged, data)
+
+    fs_tag = S3FileSystem(
+        anon=False,
+        client_kwargs={"endpoint_url": endpoint_uri},
+        s3_additional_kwargs={"Tagging": "fs=1"},
+    )
+    dst_fs_tag = test_bucket_name + "/fs-kwargs-tags-dst-default"
+    fs_tag.cp_file(source, dst_fs_tag)
+    assert s3.get_tags(dst_fs_tag) == {"fs": "1"}
+
+    dst_force_copy = test_bucket_name + "/fs-kwargs-tags-dst-copy"
+    fs_tag.cp_file(source, dst_force_copy, TaggingDirective="COPY")
+    assert s3.get_tags(dst_force_copy) == {"src": "1"}
+
+    dst_force_copy_untagged = test_bucket_name + "/fs-kwargs-untagged-dst-copy"
+    fs_tag.cp_file(untagged, dst_force_copy_untagged, TaggingDirective="COPY")
+    assert s3.get_tags(dst_force_copy_untagged) == {}
+
+    fs_replace = S3FileSystem(
+        anon=False,
+        client_kwargs={"endpoint_url": endpoint_uri},
+        s3_additional_kwargs={"TaggingDirective": "REPLACE"},
+    )
+    dst_fs_replace = test_bucket_name + "/fs-kwargs-tags-dst-replace"
+    fs_replace.cp_file(source, dst_fs_replace)
+    assert s3.get_tags(dst_fs_replace) == {}
+
+    shared_kwargs = {"ContentType": "application/octet-stream"}
+    with s3fs.S3File(s3, source, mode="ab", s3_additional_kwargs=shared_kwargs) as f:
+        f.write(b"tail")
+    assert shared_kwargs == {"ContentType": "application/octet-stream"}
+    assert s3.get_tags(source) == {"src": "1"}
+
+
+@pytest.mark.parametrize("size", [1024, 6 * 2**20])
+def test_append_keeps_existing_tags(s3, size):
+    path = test_bucket_name + f"/append-tags-{size}"
+    data = b"z" * size
+    s3.pipe_file(path, data)
+    tags = {"tier": "hot", "space key": "a b+c"}
+    s3.put_tags(path, tags)
+
+    with s3.open(path, "ab") as f:
+        f.write(b"tail")
+
+    assert s3.get_tags(path) == tags
+    assert s3.cat_file(path) == data + b"tail"
+
+
+@pytest.mark.parametrize("size", [1024, 6 * 2**20])
+def test_append_explicit_tagging_overrides_existing(s3, size):
+    path = test_bucket_name + f"/append-tags-override-{size}"
+    data = b"z" * size
+    s3.pipe_file(path, data)
+    s3.put_tags(path, {"orig": "1"})
+
+    with s3.open(path, "ab", Tagging="new=2") as f:
+        f.write(b"tail")
+
+    assert s3.get_tags(path) == {"new": "2"}
+    assert s3.cat_file(path) == data + b"tail"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError("Access Denied"),
+        OSError(errno.ENOSYS, "Not Implemented"),
+        OSError(errno.EPERM, "Method Not Allowed"),
+    ],
+)
+def test_copy_and_append_tags_error_warns(s3, monkeypatch, caplog, error):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    suffix = getattr(error, "errno", "perm")
+    source = f"{test_bucket_name}/tags-err-src-{suffix}"
+    target = f"{test_bucket_name}/tags-err-dst-{suffix}"
+    data = b"d" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    s3.put_tags(source, {"k": "v"})
+
+    orig_call_s3 = s3._call_s3
+
+    async def failing_get_tagging(method, *akwarglist, **kwargs):
+        if method == "get_object_tagging":
+            raise error
+        return await orig_call_s3(method, *akwarglist, **kwargs)
+
+    monkeypatch.setattr(s3, "_call_s3", failing_get_tagging)
+
+    with caplog.at_level("WARNING", logger="s3fs"):
+        s3.cp_file(source, target)
+    assert s3.cat_file(target) == data
+    assert any("Could not read object tags" in r.message for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="s3fs"):
+        with s3.open(source, "ab") as f:
+            f.write(b"tail")
+    assert s3.cat_file(source) == data + b"tail"
+    assert any("Could not read object tags" in r.message for r in caplog.records)
+
+
+def test_copy_and_append_tags_unexpected_error_propagates(s3, monkeypatch):
+    monkeypatch.setattr(s3fs.core, "MANAGED_COPY_THRESHOLD", 5 * 2**20)
+    source = test_bucket_name + "/tags-unexpected-err-src"
+    target = test_bucket_name + "/tags-unexpected-err-dst"
+    data = b"e" * (6 * 2**20)
+    s3.pipe_file(source, data)
+    s3.put_tags(source, {"k": "v"})
+
+    orig_call_s3 = s3._call_s3
+
+    async def failing_get_tagging(method, *akwarglist, **kwargs):
+        if method == "get_object_tagging":
+            raise OSError(errno.EIO, "I/O error")
+        return await orig_call_s3(method, *akwarglist, **kwargs)
+
+    monkeypatch.setattr(s3, "_call_s3", failing_get_tagging)
+
+    with pytest.raises(OSError) as exc_info:
+        s3.cp_file(source, target)
+    assert exc_info.value.errno == errno.EIO
+
+    with pytest.raises(OSError) as exc_info:
+        with s3.open(source, "ab") as f:
+            f.write(b"tail")
+    assert exc_info.value.errno == errno.EIO
+
+
 def test_sync_from_wihin_async(s3):
     # if treating as sync but within an even loop, e.g., calling from jupyter;
     # IO happens on dedicated thread.
