@@ -2102,7 +2102,7 @@ class S3FileSystem(AsyncFileSystem):
         return {v["Key"]: v["Value"] for v in response["TagSet"]}
 
     async def _get_tagging_str(self, bucket, key, version_id=None, *akwarglist):
-        """Return URL-encoded Tagging string for an object, or None."""
+        """Return URL-encoded Tagging string, empty string if untagged, or None on read error."""
         try:
             response = await self._call_s3(
                 "get_object_tagging",
@@ -2123,7 +2123,7 @@ class S3FileSystem(AsyncFileSystem):
             raise
         tag_set = response.get("TagSet")
         if not tag_set:
-            return None
+            return ""
         return urllib.parse.urlencode(
             [(tag["Key"], tag["Value"]) for tag in tag_set],
             quote_via=urllib.parse.quote,
@@ -2502,11 +2502,19 @@ class S3FileSystem(AsyncFileSystem):
                     tagging_directive == "COPY"
                     or "Tagging" not in self.s3_additional_kwargs
                 ):
-                    tagging = await self._get_tagging_str(bucket, key, vers, kwargs)
+                    tag_kwargs = {
+                        k: v for k, v in kwargs.items() if k != "ExpectedBucketOwner"
+                    }
+                    if "CopySourceExpectedBucketOwner" in kwargs:
+                        tag_kwargs["ExpectedBucketOwner"] = kwargs[
+                            "CopySourceExpectedBucketOwner"
+                        ]
+                    tagging = await self._get_tagging_str(bucket, key, vers, tag_kwargs)
                     if tagging:
                         kwargs = {**kwargs, "Tagging": tagging}
                     elif (
-                        tagging_directive == "COPY"
+                        tagging == ""
+                        and tagging_directive == "COPY"
                         and "Tagging" in self.s3_additional_kwargs
                     ):
                         kwargs = {**kwargs, "Tagging": ""}
