@@ -7,6 +7,7 @@ import math
 import mimetypes
 import os
 import socket
+import urllib.parse
 import weakref
 import re
 
@@ -2100,6 +2101,34 @@ class S3FileSystem(AsyncFileSystem):
         )
         return {v["Key"]: v["Value"] for v in response["TagSet"]}
 
+    async def _get_tagging_str(self, bucket, key, version_id=None, *akwarglist):
+        """Return URL-encoded Tagging string for an object, or None."""
+        try:
+            response = await self._call_s3(
+                "get_object_tagging",
+                *akwarglist,
+                Bucket=bucket,
+                Key=key,
+                **version_id_kw(version_id),
+            )
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or exc.errno in (
+                errno.ENOSYS,
+                errno.EPERM,
+            ):
+                logger.warning(
+                    "Could not read object tags for %s/%s: %s", bucket, key, exc
+                )
+                return None
+            raise
+        tag_set = response.get("TagSet")
+        if not tag_set:
+            return None
+        return urllib.parse.urlencode(
+            [(tag["Key"], tag["Value"]) for tag in tag_set],
+            quote_via=urllib.parse.quote,
+        )
+
     def put_tags(self, path, tags, mode="o"):
         """Set tags for given existing key
 
@@ -2464,6 +2493,23 @@ class S3FileSystem(AsyncFileSystem):
                 "head_object", Bucket=bucket, Key=key, **version_id_kw(vers)
             )
             kwargs = {**{k: head[k] for k in _COPY_KWARGS if k in head}, **kwargs}
+        if multipart:
+            tagging_directive = kwargs.get(
+                "TaggingDirective", self.s3_additional_kwargs.get("TaggingDirective")
+            )
+            if tagging_directive != "REPLACE" and "Tagging" not in kwargs:
+                if (
+                    tagging_directive == "COPY"
+                    or "Tagging" not in self.s3_additional_kwargs
+                ):
+                    tagging = await self._get_tagging_str(bucket, key, vers, kwargs)
+                    if tagging:
+                        kwargs = {**kwargs, "Tagging": tagging}
+                    elif (
+                        tagging_directive == "COPY"
+                        and "Tagging" in self.s3_additional_kwargs
+                    ):
+                        kwargs = {**kwargs, "Tagging": ""}
         if etag_copy:
             await self._copy_etag_preserved(
                 path1, path2, size, total_parts=int(parts_suffix), **kwargs
@@ -2747,7 +2793,9 @@ class S3File(AbstractBufferedFile):
         self.mpu = None
         self.parts = None
         self.fill_cache = fill_cache
-        self.s3_additional_kwargs = s3_additional_kwargs or {}
+        self.s3_additional_kwargs = (
+            dict(s3_additional_kwargs) if s3_additional_kwargs else {}
+        )
         self.req_kw = {"RequestPayer": "requester"} if requester_pays else {}
         self._request_payer_kw = {"RequestPayer": self.req_kw.get("RequestPayer")}
         self.read_kw = self._request_payer_kw
@@ -2812,6 +2860,28 @@ class S3File(AbstractBufferedFile):
 
             # Reflect head
             self.s3_additional_kwargs.update(head)
+
+            if (
+                "Tagging" not in self.s3_additional_kwargs
+                and "Tagging" not in self.fs.s3_additional_kwargs
+                and "Tagging" not in self.kwargs
+            ):
+                try:
+                    tagging = sync(
+                        self.fs.loop,
+                        self.fs._get_tagging_str,
+                        bucket,
+                        key,
+                        self.version_id,
+                        self.s3_additional_kwargs,
+                        self._request_payer_kw,
+                        self.kwargs,
+                    )
+                except Exception:
+                    self.closed = True
+                    raise
+                if tagging:
+                    self.s3_additional_kwargs["Tagging"] = tagging
 
         if (
             "r" in mode
