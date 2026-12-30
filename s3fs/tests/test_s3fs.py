@@ -2421,6 +2421,26 @@ def test_append(s3):
         assert filehead == head
 
 
+@pytest.mark.parametrize("size", [10 * 2**20 + 1, 20 * 2**20 + 1])
+@pytest.mark.parametrize("tail", [b"", b"tail", b"b" * (5 * 2**20 + 7)])
+@pytest.mark.parametrize("autocommit", [True, False])
+def test_append_multiple_copy_parts(s3, monkeypatch, size, tail, autocommit):
+    # Lower the copy limit without lowering S3's minimum part size.
+    monkeypatch.setattr(s3fs.core.S3File, "part_max", 10 * 2**20)
+    data = (b"0123456789abcdef" * ((size + 15) // 16))[:size]
+    s3.pipe_file(a, data)
+
+    with s3.open(a, "ab", block_size=5 * 2**20, autocommit=autocommit) as f:
+        f.write(tail)
+        assert f.tell() == size + len(tail)
+
+    if not autocommit:
+        assert s3.cat_file(a) == data
+        f.commit()
+
+    assert s3.cat_file(a) == data + tail
+
+
 def test_bigger_than_block_read(s3):
     with s3.open(test_bucket_name + "/2014-01-01.csv", "rb", block_size=3) as f:
         out = []
