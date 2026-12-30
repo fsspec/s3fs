@@ -2796,6 +2796,10 @@ class S3File(AbstractBufferedFile):
                 **version_id_kw(version_id),
             )
 
+            if head["ContentLength"] > self.part_max:
+                # Keep all ranges tied to the object whose size we used.
+                self._append_etag = head["ETag"]
+
             head = {
                 key: value
                 for key, value in head.items()
@@ -2858,17 +2862,27 @@ class S3File(AbstractBufferedFile):
                 if num_parts > 1:
                     end = min(start + part_size, self._append_size) - 1
                     copy_kwargs["CopySourceRange"] = f"bytes={start}-{end}"
+                    copy_kwargs["CopySourceIfMatch"] = self._append_etag
                 part_number = len(self.parts) + 1
-                out = self._call_s3(
-                    "upload_part_copy",
-                    self.s3_additional_kwargs,
-                    Bucket=self.bucket,
-                    Key=self.key,
-                    PartNumber=part_number,
-                    UploadId=self.mpu["UploadId"],
-                    CopySource=self.path,
-                    **copy_kwargs,
-                )
+                try:
+                    out = self._call_s3(
+                        "upload_part_copy",
+                        self.s3_additional_kwargs,
+                        Bucket=self.bucket,
+                        Key=self.key,
+                        PartNumber=part_number,
+                        UploadId=self.mpu["UploadId"],
+                        CopySource=self.path,
+                        **copy_kwargs,
+                    )
+                except Exception:
+                    try:
+                        self._abort_mpu()
+                    except Exception:
+                        logger.warning(
+                            "Failed to abort multipart upload", exc_info=True
+                        )
+                    raise
                 self.parts.append(
                     {"PartNumber": part_number, "ETag": out["CopyPartResult"]["ETag"]}
                 )
