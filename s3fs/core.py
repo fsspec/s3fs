@@ -2071,6 +2071,10 @@ class S3FileSystem(AsyncFileSystem):
         refresh : bool (=False)
             (ignored)
         """
+        meta, _ = await self._metadata_and_headers(path, **kwargs)
+        return meta
+
+    async def _metadata_and_headers(self, path, **kwargs):
         bucket, key, version_id = self.split_path(path)
         response = await self._call_s3(
             "head_object",
@@ -2080,7 +2084,7 @@ class S3FileSystem(AsyncFileSystem):
             **version_id_kw(version_id),
         )
         meta = {k.replace("_", "-"): v for k, v in response["Metadata"].items()}
-        return meta
+        return meta, response
 
     metadata = sync_wrapper(_metadata)
 
@@ -2185,9 +2189,13 @@ class S3FileSystem(AsyncFileSystem):
 
         kw_args = {k.replace("_", "-"): v for k, v in kw_args.items()}
         bucket, key, version_id = self.split_path(path)
-        metadata = await self._metadata(path)
+        metadata, head = await self._metadata_and_headers(path)
         metadata.update(**kw_args)
-        copy_kwargs = copy_kwargs or {}
+        # REPLACE also drops content headers unless we supply them on the copy.
+        copy_kwargs = {
+            **{k: head[k] for k in _COPY_KWARGS if k != "Metadata" and k in head},
+            **(copy_kwargs or {}),
+        }
 
         # remove all keys that are None
         for kw_key in kw_args:
