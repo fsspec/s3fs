@@ -3811,6 +3811,32 @@ def test_find_with_prefix_and_maxdepth(s3):
     assert len([r for r in result3 if "file_" in r]) == 5
 
 
+@pytest.mark.parametrize("prefix", ["run/", "run/part"])
+def test_find_with_nested_prefix_and_maxdepth(s3, prefix):
+    root = test_bucket_name + "/outputs"
+    file = root + "/run/part-0"
+    directory = root + "/run/part-1"
+    nested = directory + "/data"
+    for key in (file, nested, root + "/other/part-2"):
+        s3.touch(key)
+
+    assert s3.find(root, prefix=prefix, maxdepth=1) == []
+    assert s3.find(root, prefix=prefix, maxdepth=1, detail=True) == {}
+    assert s3.find(root, prefix=prefix, maxdepth=2) == [file]
+    assert s3.find(root, prefix=prefix, maxdepth=2, withdirs=True) == [file, directory]
+    assert sorted(s3.find(root, prefix=prefix, maxdepth=3)) == [file, nested]
+
+
+def test_find_with_placeholder_prefix_and_maxdepth(s3):
+    root = test_bucket_name + "/outputs"
+    prefix = "run/part/"
+    marker = root + "/" + prefix
+    s3.touch(marker)
+
+    assert s3.find(root, prefix=prefix, maxdepth=2, withdirs=True) == []
+    assert s3.find(root, prefix=prefix, maxdepth=3) == [marker]
+
+
 def test_list_after_find(s3):
     before = s3.ls("s3://test")
     s3.invalidate_cache("s3://test/2014-01-01.csv")

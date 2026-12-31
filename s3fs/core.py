@@ -1056,6 +1056,11 @@ class S3FileSystem(AsyncFileSystem):
                     detail=detail,
                     **kwargs,
                 )
+            # S3 starts listing after the entire prefix, but maxdepth is
+            # relative to path. Each delimiter in the prefix consumes a level.
+            maxdepth -= prefix.count("/")
+            if maxdepth <= 0:
+                return {} if detail else []
             # maxdepth + prefix: one delimiter-based listing for the first level
             # (server-side prefix filter), then recurse into matching subdirs
             # normally — avoids fetching all nested objects up front.
