@@ -1,5 +1,4 @@
 import asyncio
-import bisect
 import errno
 import io
 import logging
@@ -1103,50 +1102,32 @@ class S3FileSystem(AsyncFileSystem):
             except FileNotFoundError:
                 out = []
         dirs = []
-        sdirs = set()
         thisdircache = {}
         for o in out:
-            # not self._parent, because that strips "/" from placeholders
-            par = o["name"].rsplit("/", maxsplit=1)[0]
-            o["Key"] = o["name"]
             name = o["name"]
-            while "/" in par:
-                if par not in sdirs:
-                    sdirs.add(par)
-                    d = False
-                    if len(path) <= len(par):
-                        d = {
-                            "Key": par,
-                            "Size": 0,
-                            "name": par,
-                            "StorageClass": "DIRECTORY",
-                            "type": "directory",
-                            "size": 0,
-                        }
-                        dirs.append(d)
-                    thisdircache[par] = []
-                    ppar = self._parent(par)
-                    if ppar in thisdircache:
-                        if d and d not in thisdircache[ppar]:
-                            thisdircache[ppar].append(d)
-                if par in sdirs and not name.endswith("/"):
-                    # exclude placeholdees, they do not belong in the directory listing
-                    thisdircache[par].append(o)
-                par, name, o = par.rsplit("/", maxsplit=1)[0], par, d
+            o["Key"] = name
+            # A trailing slash marks a directory, not a file in its listing.
+            child = None if name.endswith("/") else o
+            par = name.rsplit("/", 1)[0]
+            while "/" in par and len(par) >= len(path):
                 if par in thisdircache:
+                    if child is not None:
+                        thisdircache[par].append(child)
                     break
 
-        # Explicitly add directories to their parents in the dircache
-        for d in dirs:
-            par = self._parent(d["name"])
-            if par in thisdircache:
-                # listing is sorted
-                ind = bisect.bisect_right(
-                    thisdircache[par], d["name"], key=lambda _: _["name"]
-                )
-                if thisdircache[par][ind - 1]["name"] != d["name"]:
-                    # name is not already present
-                    thisdircache[par].insert(ind, d)
+                # Link each directory to its parent only on first discovery.
+                # S3 key order need not match directory name order.
+                thisdircache[par] = [] if child is None else [child]
+                child = {
+                    "Key": par,
+                    "Size": 0,
+                    "name": par,
+                    "StorageClass": "DIRECTORY",
+                    "type": "directory",
+                    "size": 0,
+                }
+                dirs.append(child)
+                par = par.rsplit("/", 1)[0]
 
         if not prefix:
             for k, v in thisdircache.items():

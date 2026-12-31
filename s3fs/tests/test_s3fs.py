@@ -4411,6 +4411,19 @@ def test_find_ls_fail(s3):
     assert out == out0
 
 
+def test_find_cached_directory_sorts_before_sibling_files(s3):
+    root = test_bucket_name + "/reports"
+    # "day/" sorts after "day-1" in S3, but the directory name "day" sorts first.
+    keys = ["day-1", "day-2", "day-3", "day/part.csv", "summary"]
+    s3.pipe({f"{root}/{key}": b"data" for key in keys})
+    s3.invalidate_cache()
+
+    s3.find(root)
+
+    assert root in s3.dircache
+    assert s3.ls(root) == s3.ls(root, refresh=True)
+
+
 def test_find_missing_ls(s3):
     # https://github.com/fsspec/s3fs/issues/988#issuecomment-3436727753
     BUCKET = test_bucket_name
