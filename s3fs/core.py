@@ -2191,9 +2191,10 @@ class S3FileSystem(AsyncFileSystem):
         bucket, key, version_id = self.split_path(path)
         metadata, head = await self._metadata_and_headers(path)
         metadata.update(**kw_args)
-        # REPLACE also drops content headers unless we supply them on the copy.
+        # Keep the object's settings when replacing its metadata in place.
+        preserve = _COPY_KWARGS + ["StorageClass", "WebsiteRedirectLocation"]
         copy_kwargs = {
-            **{k: head[k] for k in _COPY_KWARGS if k != "Metadata" and k in head},
+            **{k: head[k] for k in preserve if k != "Metadata" and k in head},
             **(copy_kwargs or {}),
         }
 

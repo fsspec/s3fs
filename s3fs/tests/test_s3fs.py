@@ -588,6 +588,27 @@ def test_setxattr_keeps_content_headers(s3):
     assert head["Metadata"] == {"source": "upload"}
 
 
+@pytest.mark.parametrize(
+    "field, original, override",
+    [
+        ("StorageClass", "STANDARD_IA", "ONEZONE_IA"),
+        ("WebsiteRedirectLocation", "/old", "/new"),
+    ],
+)
+def test_setxattr_preserves_copy_options(s3, field, original, override):
+    path = test_bucket_name + "/object"
+    client = get_boto3_client()
+    obj = {"Bucket": test_bucket_name, "Key": "object"}
+    client.put_object(**obj, Body=b"data", **{field: original})
+    assert client.head_object(**obj)[field] == original
+
+    s3.setxattr(path, batch="daily")
+    assert client.head_object(**obj).get(field) == original
+
+    s3.setxattr(path, copy_kwargs={field: override}, batch=None)
+    assert client.head_object(**obj)[field] == override
+
+
 def test_xattr_setxattr_in_write_mode(s3):
     s3file = s3.open(a, "wb")
     with pytest.raises(NotImplementedError):
