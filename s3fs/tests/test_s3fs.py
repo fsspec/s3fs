@@ -561,6 +561,54 @@ def test_xattr(s3):
     assert s3.info(filename)["ETag"] == etag
 
 
+def test_setxattr_keeps_content_headers(s3):
+    import gzip
+
+    path = test_bucket_name + "/logs.gz"
+    s3.pipe_file(
+        path,
+        gzip.compress(b"record"),
+        ContentType="text/plain",
+        ContentEncoding="gzip",
+        Metadata={"source": "upload"},
+    )
+
+    s3.setxattr(path, batch="daily")
+
+    client = get_boto3_client()
+    head = client.head_object(Bucket=test_bucket_name, Key="logs.gz")
+    assert head["ContentEncoding"] == "gzip"
+    assert head["ContentType"] == "text/plain"
+    assert head["Metadata"] == {"source": "upload", "batch": "daily"}
+
+    s3.setxattr(path, copy_kwargs={"ContentType": "text/csv"}, batch=None)
+    head = client.head_object(Bucket=test_bucket_name, Key="logs.gz")
+    assert head["ContentType"] == "text/csv"
+    assert head["ContentEncoding"] == "gzip"
+    assert head["Metadata"] == {"source": "upload"}
+
+
+@pytest.mark.parametrize(
+    "field, original, override",
+    [
+        ("StorageClass", "STANDARD_IA", "ONEZONE_IA"),
+        ("WebsiteRedirectLocation", "/old", "/new"),
+    ],
+)
+def test_setxattr_preserves_copy_options(s3, field, original, override):
+    path = test_bucket_name + "/object"
+    client = get_boto3_client()
+    obj = {"Bucket": test_bucket_name, "Key": "object"}
+    client.put_object(**obj, Body=b"data", **{field: original})
+    assert client.head_object(**obj)[field] == original
+
+    s3.setxattr(path, batch="daily")
+    assert client.head_object(**obj).get(field) == original
+
+    s3.setxattr(path, copy_kwargs={field: override}, batch=None)
+    assert client.head_object(**obj)[field] == override
+
+
 def test_xattr_setxattr_in_write_mode(s3):
     s3file = s3.open(a, "wb")
     with pytest.raises(NotImplementedError):
